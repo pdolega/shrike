@@ -23,6 +23,32 @@ pub fn Measure.name(m: Measure) -> str {
     match m { .Auto => "auto", .Narrow => "narrow", .Wide => "wide", .Full => "full" }
 }
 
+/// Which program edits text with AI: the one that is installed, Claude before Codex,
+/// or always the one named.
+@derive(Copy, Eq, Show)
+pub enum AiProvider { Off, Auto, Claude, Codex }
+
+pub fn AiProvider.name(p: AiProvider) -> str { match p { .Off => "off", .Auto => "auto", .Claude => "claude", .Codex => "codex" } }
+
+/// The same as shown to the user.
+pub fn AiProvider.title(p: AiProvider) -> str { match p { .Off => "Off", .Auto => "Auto", .Claude => "Claude", .Codex => "Codex" } }
+
+@derive(Eq, Show)
+pub struct AiSettings {
+    pub provider: AiProvider = .Auto
+    /// In seconds, for all of a request.
+    pub timeout: u64 = 60
+    /// "default" leaves it to the program.
+    pub claude_model: str = "default"
+    pub codex_model: str = "default"
+    /// "auto" looks where they are usually installed.
+    pub claude_bin: str = "auto"
+    pub codex_bin: str = "auto"
+    /// A line about it is wrong. The user may have meant to keep text from being sent,
+    /// so none is until that is settled.
+    pub is_wrong: bool = false
+}
+
 /// Every setting. What the user changes in the window is changed here.
 pub struct Config {
     pub light: bool = false
@@ -40,6 +66,7 @@ pub struct Config {
     pub sidebar_width: Option<u64> = .None
     /// Edits are saved when the user moves on to another file or another app.
     pub autosave: bool = true
+    pub ai: AiSettings = AiSettings {}
     pub shortcuts: Vec<Shortcut> = default_shortcuts()
     /// What was wrong in the file, one sentence each.
     pub problems: Vec<str> = []
@@ -50,6 +77,10 @@ priv const MIN_ZOOM: u64 = 70
 priv const MAX_ZOOM: u64 = 200
 priv const MIN_SIDEBAR: u64 = 100
 priv const MAX_SIDEBAR: u64 = 2000
+/// How long an edit with AI may take, in seconds.
+priv const MIN_AI_TIMEOUT: u64 = 5
+priv const MAX_AI_TIMEOUT: u64 = 180
+priv const MAX_MODEL: u64 = 128
 
 /// One step up or down, as far as it goes.
 pub fn Config.zoom_by(mut c: Config, step: i64) { c.zoom = std.num.clamp(c.zoom.to_i64() + step, MIN_ZOOM.to_i64(), MAX_ZOOM.to_i64()).to_u64() }
@@ -87,11 +118,14 @@ pub fn parse(text: str) -> Config {
         n += 1
         let line = without_comment(raw).trim()
         if line.is_empty() { continue }
-        let wrong = match line.find("=") ?? line.len() {
-            at if at == line.len() => "\"${line}\" is not of the form name = value"
-            at => apply(mut c, line[0..at].trim(), unquoted(line[at + 1..].trim()), n)
-        }
-        if !wrong.is_empty() { c.problems.push("Config line ${n}: ${wrong}") }
+        let at = line.find("=") ?? line.len()
+        let name = line[0..at].trim()
+        // Its value may be a path or something pasted by mistake, so it is not repeated.
+        let is_ai = std.text.ascii_lower_str(name).starts_with("ai_") && name != AI_SHORTCUT
+        let wrong = if at < line.len() { apply(mut c, name, unquoted(line[at + 1..].trim()), n) } else if is_ai { "a setting is written name = value" } else { "\"${line}\" is not of the form name = value" }
+        if wrong.is_empty() { continue }
+        if is_ai { c.ai.is_wrong = true }
+        c.problems.push("Config line ${n}: ${wrong}")
     }
     settle_shortcuts(mut c)
     c
@@ -99,7 +133,7 @@ pub fn parse(text: str) -> Config {
 
 /// The settings and what each can be, in the order they are added to the file.
 /// A new one also has its field in `Config`, and its line in `set` and `value`.
-priv const SETTINGS: [(str, str); 9] = [
+priv const SETTINGS: [(str, str); 15] = [
     ("theme", "dark or light")
     ("font", "mono or serif")
     ("width", "auto, narrow, wide or full")
@@ -109,7 +143,16 @@ priv const SETTINGS: [(str, str); 9] = [
     ("sidebar_width", "a number from 100 to 2000")
     ("tabs", "on or off")
     ("autosave", "on or off")
+    ("ai_provider", "off, auto, claude or codex")
+    ("ai_timeout", "a number of seconds from 5 to 180")
+    ("ai_claude_model", "default or the name of a model")
+    ("ai_codex_model", "default or the name of a model")
+    ("ai_claude_bin", "auto or the full path of the program")
+    ("ai_codex_bin", "auto or the full path of the program")
 ]
+
+/// Named like these, but it is a shortcut.
+priv const AI_SHORTCUT: str = "ai_edit"
 
 /// Sets one of these; `.None` when it cannot be `value`.
 priv fn Config.set(mut c: Config, name: str, value: str) -> Option<()> {
@@ -124,6 +167,12 @@ priv fn Config.set(mut c: Config, name: str, value: str) -> Option<()> {
         "sidebar_width" => c.sidebar_width = .Some(number(value, MIN_SIDEBAR, MAX_SIDEBAR)?)
         "tabs" => c.tabs = is_on(word)?
         "autosave" => c.autosave = is_on(word)?
+        "ai_provider" => c.ai.provider = [AiProvider.Off, AiProvider.Auto, AiProvider.Claude, AiProvider.Codex][choice(word, ["off", "auto", "claude", "codex"])?]
+        "ai_timeout" => c.ai.timeout = number(value, MIN_AI_TIMEOUT, MAX_AI_TIMEOUT)?
+        "ai_claude_model" => c.ai.claude_model = model(value)?
+        "ai_codex_model" => c.ai.codex_model = model(value)?
+        "ai_claude_bin" => c.ai.claude_bin = program(value)?
+        "ai_codex_bin" => c.ai.codex_bin = program(value)?
         _ => return .None
     }
     .Some(())
@@ -141,6 +190,12 @@ pub fn Config.value(c: Config, name: str) -> str {
         "sidebar_width" => if c.sidebar_width is .Some(w) { "${w}" } else { "" }
         "tabs" => on_off(c.tabs)
         "autosave" => on_off(c.autosave)
+        "ai_provider" => c.ai.provider.name()
+        "ai_timeout" => "${c.ai.timeout}"
+        "ai_claude_model" => c.ai.claude_model.clone()
+        "ai_codex_model" => c.ai.codex_model.clone()
+        "ai_claude_bin" => c.ai.claude_bin.clone()
+        "ai_codex_bin" => c.ai.codex_bin.clone()
         _ => ""
     }
 }
@@ -152,6 +207,23 @@ priv fn number(value: str, least: u64, most: u64) -> Option<u64> {
     if n < least || n > most { .None } else { .Some(n) }
 }
 
+/// The name of a model, which goes on a command line: nothing there may read it as
+/// something else.
+priv fn model(value: str) -> Option<str> {
+    if value.is_empty() || value.len() > MAX_MODEL || !std.text.is_ascii_alnum(value.byte(0)) { return .None }
+    let rest = std.text.skip_bytes(value, 0) { b => std.text.is_ascii_alnum(b) || shrike.source.is_one_of(b, "._:/-") }
+    if rest < value.len() { return .None }
+    .Some(if std.text.ascii_lower_str(value) == "default" { "default" } else { value.clone() })
+}
+
+/// The path of a program, and nothing but that: no arguments, no `~`.
+priv fn program(value: str) -> Option<str> {
+    if std.text.ascii_lower_str(value) == "auto" { return .Some("auto") }
+    if !value.starts_with("/") { return .None }
+    for c in value.chars() { if c < 32 || c >= 127 && c < 160 { return .None } }
+    .Some(value.clone())
+}
+
 priv fn is_on(word: str) -> Option<bool> {
     match word { "on" | "true" | "yes" => .Some(true), "off" | "false" | "no" => .Some(false), _ => .None }
 }
@@ -161,7 +233,7 @@ priv fn on_off(on: bool) -> str { if on { "on" } else { "off" } }
 /// Carries one line out; answers what is wrong with it, or "".
 priv fn apply(mut c: Config, name: str, value: str, line: u64) -> str {
     for (setting, allowed) in SETTINGS {
-        if setting == name { return if c.set(name, value) is .None { "${name} is ${allowed}, not \"${value}\"" } else { "" } }
+        if setting == name { return if c.set(name, value) is .Some(_) { "" } else if name.starts_with("ai_") { "${name} is ${allowed}" } else { "${name} is ${allowed}, not \"${value}\"" } }
     }
     let .Some(i) = c.shortcuts.find_index({ s => s.name == name }) else { return "there is no setting \"${name}\"" }
     let keys: Option<Chord> = .None

@@ -18,6 +18,8 @@ pub enum Command {
     JumpToHeading
     Find
     Replace
+    /// Has the selected text rewritten.
+    AiEdit
     ToggleReading
     ToggleTheme
     ToggleFont
@@ -53,7 +55,7 @@ pub struct Chord { pub key: ui.KeyIn, pub mods: ui.Mods }
 /// Every command: what it is called in the config file, in the command palette and on
 /// the page of shortcuts, and its keys until the user sets others. The palette keeps
 /// this order.
-priv const COMMANDS: [(Command, str, str, str, str); 24] = [
+priv const COMMANDS: [(Command, str, str, str, str); 25] = [
     (.NewFile, "new_file", "New File", "New file", "cmd+n")
     (.OpenFile, "open_file", "Open File…", "Open…", "cmd+o")
     (.Save, "save", "Save", "Save", "cmd+s")
@@ -68,6 +70,7 @@ priv const COMMANDS: [(Command, str, str, str, str); 24] = [
     (.JumpToHeading, "jump_to_heading", "Jump to Heading", "Jump to heading", "cmd+shift+o")
     (.Find, "find", "Find", "Find", "cmd+f")
     (.Replace, "replace", "Replace", "Replace", "cmd+r")
+    (.AiEdit, "ai_edit", "Edit Selection with AI…", "Edit selection with AI…", "cmd+j")
     (.ToggleReading, "toggle_reading", "Toggle Reading Mode", "Read or edit", "cmd+e")
     (.ToggleTheme, "toggle_theme", "Toggle Light and Dark Theme", "Light or dark", "cmd+shift+l")
     (.ToggleFont, "toggle_font", "Toggle Mono and Serif Font", "Mono or serif", "cmd+shift+f")

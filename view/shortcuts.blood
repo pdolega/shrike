@@ -49,7 +49,7 @@ priv fn shortcut_groups(app: shrike.state.App) -> Vec<ShortcutGroup> {
         group_of(app, "View", [
             .ToggleReading, .ToggleSidebar, .ToggleTheme, .ToggleFont, .ZoomIn, .ZoomOut, .ZoomReset, .KeyboardShortcuts
         ], [])
-        group_of(app, "Writing", [], [
+        group_of(app, "Writing", [.AiEdit], [
             ("Bold", "cmd+b"), ("Italic", "cmd+i"), ("Previous paragraph", "opt+up"), ("Next paragraph", "opt+down")
         ])
     ]

@@ -33,7 +33,7 @@ fn turns(mut h: Held, mut t: shrike.app.Turn, n: u64 = 8) needs { shrike.app.Mac
     for _ in 0..n {
         shrike.app.show_window(mut h.r, h.app)
         let _ = shrike.app.pump(mut h.r, mut h.app, mut t)
-        shrike.app.finish_turn(mut h.r, mut h.app, mut t)
+        shrike.app.end_turn(mut h.r, mut h.app, mut t)
     }
 }
 /// A few turns of a new loop.

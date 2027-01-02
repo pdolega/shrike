@@ -47,6 +47,28 @@ extern service Mac {
     /// screen, remembered as `name`. Files dropped on it come in like those of
     /// another launch. Adds our items to the menu bar, too.
     fn setup_window(window: u64, name: [u8]) = "shrike_setup_window"
+    /// Puts `mark` behind all input that macOS has for that window, as an event of that `kind`.
+    /// Its number there is twice `mark`, and one more when an input method is at work by then.
+    fn mark_input(window: u64, kind: u32, mark: u32) = "shrike_mark_input"
+    /// From now on the window fetches only as much as it has room for of what macOS has, and an
+    /// event of that `kind` goes behind that each time, when `is_on`. When the number of the last
+    /// one has come, so has everything. 16 when more is to come.
+    /// Whether what is typed is for a field of `ui`, `in_field`, is for `has_lost_text`.
+    fn watch_input(window: u64, kind: u32, is_on: bool, in_field: bool) = "shrike_watch_input"
+    fn last_drained() -> u32 = "shrike_last_drained"
+    /// More was typed into a field than `ui` keeps, and not all that came with it was handled.
+    fn has_lost_text() -> bool = "shrike_has_lost_text"
+    /// The user sees this from now on: x, y, width and height of the prompt, of the page and of the
+    /// scrollbar, all 0 for what is not there. A press on the page beside the
+    /// prompt does not come in. In its place there is an event with the number
+    /// `shrike.view.PRESSED`, whatever is there by the time that is handled.
+    fn see_prompt(places: [f32]) = "shrike_see_prompt"
+    /// Whether the window had no room for it since the last time, and may have dropped input.
+    fn take_lost() -> bool = "shrike_take_lost"
+    /// Whether macOS has a key or a button that went down and no window got yet.
+    fn has_press() -> bool = "shrike_has_press"
+    /// Whether a button of the mouse is down, as far as the window knows.
+    fn is_held() -> bool = "shrike_is_held"
     /// Opens the file at `path` in the user's text editor. False when there is none.
     fn edit_text(path: [u8]) -> bool = "shrike_edit_text"
     /// Shows `keys`, written as in the config file, with the item that has this number.
@@ -56,6 +78,16 @@ extern service Mac {
     fn format_count(n: u64, locale: [u8], mut out: [u8]) -> u64 = "shrike_format_count"
     /// 1 to always show scrollbars, 2 for less motion, 4 for more contrast.
     fn scrollbar_wish() -> u32 = "shrike_scrollbar_wish"
+    /// See `child.m`: starts run `number` of the program at `path`, asks whether it is
+    /// over, takes what it wrote, or ends it.
+    fn run_start(number: u64, kind: u32, who: u64, path: [u8], arguments: [u8], extra: [u8], input: [u8], most: u64, until: u64) = "shrike_run_start"
+    fn run_done(number: u64, mut end: u32, mut who: u64, mut code: i32, mut out_len: u64, mut err_len: u64) -> bool = "shrike_run_done"
+    fn run_take(number: u64, mut out: [u8], mut err: [u8]) = "shrike_run_take"
+    /// The clock of `until`, in nanoseconds.
+    fn run_now() -> u64 = "shrike_run_now"
+    fn run_cancel(number: u64) = "shrike_run_cancel"
+    /// Ends all of them and waits for that.
+    fn run_end_all() = "shrike_run_end_all"
 }
 
 pub fn main() {

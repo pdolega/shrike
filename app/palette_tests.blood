@@ -47,7 +47,7 @@ test "Cmd+K lists every command with its shortcut, and closes the box again" {
         hit(mut d, .Down, PLAIN)
     }
     // Around the end, and back.
-    assert seen.len() == 23 && d.app.palette is .Some(p) && p.at == 0
+    assert seen.len() == 24 && d.app.palette is .Some(p) && p.at == 0
     hit(mut d, .Up, PLAIN)
     assert offered(d).ends_with("| Change Text Width | [About Shrike]")
     call_palette(mut d)
@@ -87,19 +87,19 @@ test "a command that opens another box leaves that one with the keyboard" {
 }
 test "the shortcuts in the list are those of the config, also after it is reloaded" {
     provide { std.sys.MemFs } {
-        write_config("find = cmd+j\nsave_as = none\n")?
+        write_config("find = cmd+l\nsave_as = none\n")?
         let d = next_session()
-        assert keys_shown(mut d, "find") == "cmd+j" && keys_shown(mut d, "save as") == "" && keys_shown(mut d, "replace") == "cmd+r"
+        assert keys_shown(mut d, "find") == "cmd+l" && keys_shown(mut d, "save as") == "" && keys_shown(mut d, "replace") == "cmd+r"
         // The open list goes along.
         call_for(mut d, "find")
-        write_config("find = ctrl+opt+f\ncommand_palette = cmd+j\n")?
+        write_config("find = ctrl+opt+f\ncommand_palette = cmd+l\n")?
         reload_config(mut d)
         assert text_of(d, palette_panel().index(0).child("keys")) == "ctrl+opt+f"
         call_palette(mut d)
         assert offered(d) != "closed"
-        hit(mut d, .Char { ch: 'j' }, CMD)
+        hit(mut d, .Char { ch: 'l' }, CMD)
         assert offered(d) == "closed"
-        hit(mut d, .Char { ch: 'j' }, CMD)
+        hit(mut d, .Char { ch: 'l' }, CMD)
         assert offered(d) != "closed"
         hit(mut d, .Escape, PLAIN)
         write_config("command_palette = none\n")?
@@ -262,7 +262,7 @@ test "the commands fit the page, however narrow or low, and the wheel moves the 
         // The window loop takes note of this.
         d.app.bars = h - rect(d, shrike.view.scroll_id()).h
         call_palette(mut d)
-        for _ in 0..23 {
+        for _ in 0..24 {
             let (page, box) = (rect(d, shrike.view.scroll_id()), rect(d, palette_panel()))
             assert box.w > 100.0 && box.x >= page.x && box.x + box.w <= page.x + page.w && box.y + box.h <= page.y + page.h
             assert offered(d).contains("[")
@@ -295,7 +295,7 @@ test "a screen reader is told what Enter does" {
         let t = shrike.app.Turn {}
         turns(mut h, mut t, 12)
         h.app.open_palette()
-        for (query, says) in [("", "New File, cmd+n, 1 of 23"), ("width", "Change Text Width, 1 of 1"), ("untitled", "Untitled, open file, not saved to a file, 1 of 1"), ("zz", "No matching commands or open files")] {
+        for (query, says) in [("", "New File, cmd+n, 1 of 24"), ("width", "Change Text Width, 1 of 1"), ("untitled", "Untitled, open file, not saved to a file, 1 of 1"), ("zz", "No matching commands or open files")] {
             h.app.search_palette(query)
             turns(mut h, mut t, 1)
             assert t.told == says

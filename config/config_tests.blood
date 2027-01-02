@@ -83,7 +83,7 @@ test "a config written for an older version still means the same" {
     let known: Vec<str> = [
         "new_file cmd+n", "open_file cmd+o", "save cmd+s", "save_as cmd+shift+s", "close_file cmd+w"
         "next_file ctrl+tab", "previous_file ctrl+shift+tab", "go_back cmd+[", "go_forward cmd+]"
-        "toggle_sidebar cmd+1", "search_files cmd+p", "jump_to_heading cmd+shift+o", "find cmd+f", "replace cmd+r"
+        "toggle_sidebar cmd+1", "search_files cmd+p", "jump_to_heading cmd+shift+o", "find cmd+f", "replace cmd+r", "ai_edit cmd+j"
         "toggle_reading cmd+e", "toggle_theme cmd+shift+l", "toggle_font cmd+shift+f"
         "zoom_in cmd+=", "zoom_out cmd+-", "zoom_reset cmd+0", "command_palette cmd+k", "keyboard_shortcuts cmd+/"
     ]
@@ -94,7 +94,7 @@ test "a config written for an older version still means the same" {
 test "every command has a name of its own" {
     let all = shrike.config.Config {}.commands()
     for i in 0..all.len() { for k in 0..i { assert all[i] != all[k] && all[i].title() != all[k].title() } }
-    assert all.len() == 24 && all.contains(.CycleWidth) && all.contains(.About)
+    assert all.len() == 25 && all.contains(.CycleWidth) && all.contains(.About)
 }
 test "a config that is not text is reported and changes nothing" {
     provide { std.sys.MemFs } {
@@ -107,4 +107,20 @@ test "a config that is not text is reported and changes nothing" {
 test "the config is Shrike's own, in the user's config folder" {
     assert shrike.config.location("/Users/me", "") == "/Users/me/.config/shrike/config"
     assert shrike.config.location("/Users/me", "/etc/xdg") == "/etc/xdg/shrike/config"
+}
+test "the AI settings are read, and a wrong one keeps text from being sent" {
+    let plain = shrike.config.parse("").ai
+    assert plain.provider == .Auto && plain.timeout == 60 && plain.claude_model == "default" && plain.codex_bin == "auto" && !plain.is_wrong
+    let c = shrike.config.parse("ai_provider = Codex\nai_timeout = 5\nai_claude_model = claude-Opus:5/x\nai_codex_model = DEFAULT\nai_claude_bin = \"/My Apps/claude\"\nai_codex_bin = AUTO")
+    assert c.problems.is_empty() && !c.ai.is_wrong && c.ai == (shrike.config.AiSettings { provider: .Codex, timeout: 5, claude_model: "claude-Opus:5/x", claude_bin: "/My Apps/claude" })
+    for line in ["ai_provider = gpt", "ai_provider =", "ai_provider", "ai_timeout = 4", "ai_timeout = 181", "ai_timeout = 5s", "ai_claude_model = --help", "ai_claude_model = a b", "ai_codex_model = ${"a".repeat(129)}", "ai_claude_bin = claude", "ai_claude_bin = ~/bin/claude", "ai_codex_bin = /a\tb", "ai_claude_bin = /a\u{85}b", "ai_codex_bin = /a\u{9b}b", "ai_modle = x"] {
+        let bad = shrike.config.parse(line)
+        assert bad.problems.len() == 1 && bad.ai.is_wrong && bad.ai.provider == .Auto && bad.ai.timeout == 60
+    }
+    // What was written may be private. Of two lines the last good one counts.
+    assert problems("ai_claude_bin = sk-secret") == "Config line 1: ai_claude_bin is auto or the full path of the program" && !problems("ai_key = sk-secret").contains("secret")
+    let two = shrike.config.parse("ai_timeout = 20\nai_timeout = 30\nai_timeout = 1")
+    assert two.ai.timeout == 30 && two.ai.is_wrong && problems("ai_timeout = 1").contains("5 to 180")
+    // Its shortcut is one like the others.
+    assert shortcut("", "ai_edit") == "cmd+j" && shortcut("ai_edit = none", "ai_edit") == "none" && !shrike.config.parse("ai_edit = k").ai.is_wrong
 }

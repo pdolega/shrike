@@ -371,14 +371,14 @@ test "a screen reader is told the whole title, the level, the choice and the cur
 }
 test "the shortcut can be another, or none" {
     let app = showing("# One\n")
-    app.config = shrike.config.parse("jump_to_heading = cmd+j\n")
+    app.config = shrike.config.parse("jump_to_heading = cmd+l\n")
     app.config.reading = false
     let d = open_in(move app, 800.0, 600.0)
     call_headings(mut d)
     assert listed(d) == "closed"
-    hit(mut d, .Char { ch: 'j' }, CMD)
+    hit(mut d, .Char { ch: 'l' }, CMD)
     assert listed(d) == "[*H1 One]"
-    assert d.app.config.keys_text(.JumpToHeading) == "cmd+j" && shrike.config.parse("jump_to_heading = none").keys_text(.JumpToHeading) == ""
+    assert d.app.config.keys_text(.JumpToHeading) == "cmd+l" && shrike.config.parse("jump_to_heading = none").keys_text(.JumpToHeading) == ""
     assert shrike.config.parse("").keys_text(.JumpToHeading) == "cmd+shift+o"
 }
 test "Jump to Heading is first in the View menu, with its shortcut, and says when it was chosen" {

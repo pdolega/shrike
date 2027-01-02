@@ -2,7 +2,14 @@
 namespace shrike.app
 
 pub fn on(mut app: shrike.state.App, move msg: shrike.view.Msg, mut cmds: ui.Cmds<shrike.view.Msg>) {
+    if msg is .CaughtUp { mark, is_composing } { return app.caught_up(mark, is_composing) }
+    if msg is .Drained { number } {
+        app.ai_drained = .Some(number)
+        return
+    }
     let had_box = app.has_box()
+    let was_at = app.active
+    let picks = msg is .SwitchTo { .. }
     app.follow_edits()
     let is_query = msg is .Find(.Query { .. })
     let goes_on = is_query && app.trail.searching
@@ -14,9 +21,11 @@ pub fn on(mut app: shrike.state.App, move msg: shrike.view.Msg, mut cmds: ui.Cmd
         let has_jumped = app.departed(move here)
         app.trail.searching = is_query && has_jumped
     }
+    app.check_ai_edit()
     // Keys that wait behind the one that closed a box are for what is there now. The find
     // box gets the keyboard from `give_find_back`: asking for it would lose the caret.
-    if had_box && !app.has_box() && app.file().scroll.focus_turns > 0 && !is_find_next(app) { cmds.focus(shrike.view.focus_in_sight(app)) }
+    // So are they after a press on a file that came with what closed the prompt.
+    if (had_box || app.ai_near && (picks || app.active != was_at)) && !app.has_box() && app.file().scroll.focus_turns > 0 && !is_find_next(app) { cmds.focus(shrike.view.focus_in_sight(app)) }
 }
 
 /// Whether `msg` may take the user to another place, which Back takes back. Opening
@@ -46,6 +55,20 @@ priv fn is_jump_command(command: shrike.config.Command) -> bool {
 }
 
 priv fn handle(mut app: shrike.state.App, move msg: shrike.view.Msg, mut cmds: ui.Cmds<shrike.view.Msg>) {
+    if app.ai_early && app.ai_edit is .None && msg is .Edit(.Typed { .. } | .Key { .. } | .Compose { .. }) { return }
+    if app.ai_edit is .Some(_) && !stays_by_prompt(msg) {
+        match msg {
+            // The field has the keyboard, see `waits_for_prompt`: nothing goes into the text
+            // behind.
+            .Edit(.Key { key: .Escape, .. }) => app.cancel_ai_edit()
+            .Edit(_) | .Read(_) | .Write { .. } | .ToggleTask { .. } | .Language(_) => return
+            _ => app.cancel_ai_edit()
+        }
+    }
+    // The text will be laid out anew, and may take the prompt out of sight.
+    if app.ai_edit is .Some(_) && msg is .Do(.ToggleFont | .CycleWidth | .ZoomIn | .ZoomOut | .ZoomReset) | .ResizeSidebar { .. } { app.files[app.active].scroll.to_prompt = .Some(0) }
+    // Who scrolls meanwhile goes where they want.
+    if msg is .Travel(_) | .Scrollbar(.Press { .. } | .Drag { .. } | .Release { .. }) { app.files[app.active].scroll.to_prompt = .None }
     // The caret has moved on since it was noted.
     if msg is .Find(_) && !app.has_box() && app.back_to_find == .Due { app.back_to_find = .No }
     // Writing and finding go on where they are seen, and so does a question about
@@ -75,12 +98,10 @@ priv fn handle(mut app: shrike.state.App, move msg: shrike.view.Msg, mut cmds: u
             app.files[app.active].let_go()
             app.queue(move work)
         }
+        .Ai(ai) => on_ai_edit(mut app, ai)
         .Language(language) => if !app.is_reading() { on_language(mut app.files[app.active], language, mut cmds) }
         .Edit(edit) => if app.is_reading() {
-            if edit is .Typed { .. } {
-                let keys = app.config.keys_text(.ToggleReading)
-                app.status = if keys.is_empty() { "Reading mode, click \"read\" to edit" } else { "Reading mode, ${keys} to edit" }
-            }
+            if edit is .Typed { .. } { app.status = reading_hint(app) }
         } else if on_edit(mut app.files[app.active], move edit, mut cmds) is .Some(work) { app.queue(move work) }
         .Read(read) => on_read(mut app.files[app.active], read)
         .Write { block, at } => if app.is_reading() {
@@ -117,10 +138,42 @@ priv fn handle(mut app: shrike.state.App, move msg: shrike.view.Msg, mut cmds: u
         .ListRoll { top } => app.roll_list(top)
         .StayInField => app.files[app.active].scroll.wait_for_focus()
         .StayOpen => app.leaving = .None
+        // See `on`.
+        .CaughtUp { .. } | .Drained { .. } => {}
         .DismissProblem => if !app.config.problems.is_empty() { app.config.problems.drop_front(1) }
     }
 }
 
+/// Whether the prompt stays open with `msg`: that does not touch the text, nor take the
+/// user anywhere else. The rest cancels it, before it does what it is for.
+priv fn stays_by_prompt(msg: shrike.view.Msg) -> bool {
+    match msg {
+        .Do(command) => command is .AiEdit | .Save | .ToggleSidebar | .ToggleTheme | .ToggleFont | .CycleWidth | .ZoomIn | .ZoomOut | .ZoomReset
+        .Ai(_) | .Queue(.Save) | .Travel(_) | .Scrollbar(_) | .DragEnd | .Hover { .. } | .ResizeSidebar { .. } | .StayInField | .DismissProblem => true
+        _ => false
+    }
+}
+
+priv fn on_ai_edit(mut app: shrike.state.App, msg: shrike.view.AiMsg) {
+    match msg {
+        .Write { text } => app.write_ai_draft(text)
+        .Send => app.send_ai_edit()
+        .Hold => app.hold_ai_arrow()
+        .Press => app.press_ai_arrow()
+        .Composed => app.take_press_back()
+        .Beside { x, y } => app.press_beside_prompt(x, y)
+        .Cancel | .Away => app.cancel_ai_edit()
+        // See `keep_in_prompt`.
+        .Left => {}
+        .Arrow { on } => app.set_ai_arrow(on)
+        .Roll { dy } => app.files[app.active].scroll.wheel += dy
+    }
+}
+
+priv fn reading_hint(app: shrike.state.App) -> str {
+    let keys = app.config.keys_text(.ToggleReading)
+    if keys.is_empty() { "Reading mode, click \"read\" to edit" } else { "Reading mode, ${keys} to edit" }
+}
 /// Selecting on a page that is only read. The text stays as it is.
 priv fn on_read(mut f: shrike.state.OpenFile, msg: shrike.view.ReadMsg) {
     f.pressed = .None

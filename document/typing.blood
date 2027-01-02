@@ -26,8 +26,8 @@ pub fn Document.paste(mut d: Document, text: str) {
 
 /// Runs `change`, which answers whether it did something, on the editor as one undo step.
 priv fn edit(mut d: Document, streak: Streak, change: |Document, mut Editor| -> bool) {
-    d.make_typable()
     as_step(mut d, streak) { mut d =>
+        d.make_typable()
         if std.mem.replace(mut d.editor, .None) is .Some(e) {
             let changed = change(d, mut e)
             d.editor = .Some(move e)

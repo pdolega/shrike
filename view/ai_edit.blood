@@ -1,0 +1,192 @@
+/// The prompt beside the selected text, which says how to rewrite that.
+namespace shrike.view
+
+/// How tall it is with nothing to say but its one line, and that line with a note below.
+pub const PROMPT_H: f32 = 48.0
+priv const PROMPT_LINE: f32 = 46.0
+priv const PROMPT_LINE_NOTED: f32 = 39.0
+priv const PROMPT_LEFT: f32 = 13.0
+/// The space that a field has around its text by itself.
+priv const FIELD_AIR: f32 = 8.0
+priv const PROMPT_RIGHT: f32 = 8.0
+/// The arrow, and the space around it that a press may hit, too.
+priv const ARROW: f32 = 30.0
+priv const ARROW_HIT: f32 = 34.0
+priv const NOTE_PT: f32 = 12.0
+priv const NOTE_LINE: f32 = 16.0
+/// None of the notes needs more, even in the narrowest window.
+priv const NOTE_MOST: u64 = 4
+/// In a page narrower than this the footer alone says who gets the text.
+priv const PROMPT_WIDE: f32 = 552.0
+priv const PROMPT_NARROW: f32 = 335.0
+
+pub fn prompt_id() -> ui.Id { ui.key("root").child("body").child("page").child("ai") }
+
+/// The box itself, its field, and the arrow that sends what is in there.
+pub fn prompt_box() -> ui.Id { prompt_id().child("place").child("panel") }
+pub fn prompt_field() -> ui.Id { prompt_box().child("line").child("q") }
+pub fn prompt_arrow() -> ui.Id { prompt_box().child("line").child("go") }
+
+priv fn draw_prompt(app: shrike.state.App, p: shrike.state.AiEdit, page_w: f32, mut v: ui.View<Msg>) {
+    // Where the text goes is on it from the start.
+    let .Some(found) = p.found else { return }
+    let .Some(at) = app.ai_area else { return }
+    let look = app.look()
+    let light = look.light
+    let is_running = p.asked is .Some(_)
+    let width = std.num.max(box_width(page_w), 0.0)
+    let small = bar_font(look, NOTE_PT)
+    let note = if is_running { "Generating…  ·  Esc to cancel" } else { p.problem.clone() }
+    let lines = wrapped(note, std.num.max(cells_in(width - 2.0 - 2.0 * PROMPT_LEFT, small, mut v), 1), NOTE_MOST)
+    let height = if lines.is_empty() { PROMPT_H } else { 2.0 + PROMPT_LINE_NOTED + lines.len().to_f32() * NOTE_LINE + 6.0 }
+    let page_h = app.page_h ?? v.vp().h - app.bars
+    let place = shrike.state.PromptPlace.beside(at, ui.Size { w: width, h: height }, ui.Size { w: page_w, h: page_h })
+    v.stack("ai", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.col("place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: place.x, top: place.y } }) { mut v =>
+            let edge = if app.scrollbar.wish.contrast { quoted(light) } else { focus_edge(light) }
+            let frame = v.style(ui.Style { overlay: true, bg: .Some(bg(light)), border_w: 1.0, border: .Some(edge), radius: 8.0, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if light { 0.12 } else { 0.4 } })
+            v.col("panel", ui.Box { w: .Fixed(width), h: .Fixed(height), pad: ui.Insets.xy(1.0, 1.0), style: frame }) { mut v =>
+                v.row("line", ui.Box { w: .Fill, h: .Fixed(if lines.is_empty() { PROMPT_LINE } else { PROMPT_LINE_NOTED }), gap: if page_w < PROMPT_WIDE { 6.0 } else { 12.0 }, align: .Center, pad: ui.Insets { left: PROMPT_LEFT - FIELD_AIR, top: 0.0, right: PROMPT_RIGHT - (ARROW_HIT - ARROW) / 2.0, bottom: 0.0, specified: true } }) { mut v =>
+                    draw_instruction(app, p, page_w, width, mut v)
+                    if page_w >= PROMPT_WIDE {
+                        v.text("who", found.provider.name(), v.style(ui.Style { color: .Some(hint(light)), font: small }))
+                    }
+                    if is_running { draw_ring(app, mut v) } else { draw_arrow(p, light, mut v) }
+                }
+                if !lines.is_empty() {
+                    v.col("note", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(PROMPT_LEFT, 0.0) }) { mut v =>
+                        let ink = v.style(ui.Style { color: .Some(if is_running { hint(light) } else { warning(light) }), font: small })
+                        for i in 0..lines.len() { v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(NOTE_LINE), align: .Center }) { mut v => v.text("text", lines[i], ink) } }
+                    }
+                }
+            }
+            // The keyboard stays in the field, or here while there is none.
+            v.on_input(|move ev| match ev.kind {
+                .Wheel { dy, .. } => .Send(Msg.Ai(.Roll { dy }))
+                .Down { .. } if is_running => .Take
+                .Down { button: .Left, .. } => .Send(Msg.Ai(.Arrow { on: false }))
+                .Down { .. } | .Key { .. } => .Pass
+                _ => .Take
+            })
+        }
+    }
+    // The page behind only scrolls.
+    v.on_input(|move ev| match ev.kind {
+        .Down { .. } => .Send(Msg.Ai(.Beside { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }))
+        .Wheel { dy, .. } => .Send(Msg.Ai(.Roll { dy }))
+        .Move => .Take
+        _ => .Pass
+    })
+}
+
+/// Where the prompt was shown until just now. A press from before the user could see that it is
+/// gone, or elsewhere, is not for what is there now. Lies over the whole window, as the page
+/// may have moved.
+priv fn draw_prompt_guard(app: shrike.state.App, mut v: ui.View<Msg>) {
+    let is_open = app.ai_edit is .Some(_)
+    if !is_open && !app.ai_early { return }
+    // The last one is the prompt itself.
+    let n = if is_open { std.num.max(app.ai_shown.len(), 1) - 1 } else { app.ai_shown.len() }
+    let places = app.ai_shown[0..n].to_vec()
+    if is_open { for gone in app.ai_gone { places.push(gone) } }
+    for place in places {
+        let was = place.box
+        // That blocks nothing: the text keeps the keyboard, and the rest its presses.
+        v.stack_ix(place.mark.to_u64(), ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+            v.col("place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: std.num.max(was.x, 0.0), top: std.num.max(was.y, 0.0) } }) { mut v =>
+                v.spacer("panel", .Fixed(was.w), .Fixed(was.h))
+                v.on_input(|move ev| match ev.kind {
+                    .Down { .. } => .Send(if is_open { Msg.Ai(.Beside { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }) } else { Msg.StayInField })
+                    .Wheel { dy, .. } => .Send(Msg.Ai(.Roll { dy }))
+                    .Key { .. } => .Pass
+                    _ => .Take
+                })
+            }
+        }
+    }
+}
+
+/// The field, or what was in it while that is carried out.
+priv fn draw_instruction(app: shrike.state.App, p: shrike.state.AiEdit, page_w: f32, width: f32, mut v: ui.View<Msg>) {
+    let look = app.look()
+    let size: f32 = if page_w >= PROMPT_WIDE { 15.0 } else if page_w >= PROMPT_NARROW { 14.0 } else { 13.0 }
+    let font = bar_font(look, size)
+    if p.asked is .Some(_) {
+        v.row("asked", ui.Box { w: .Fill, h: .Fixed(BOX_LINE), align: .Center, pad: ui.Insets.xy(FIELD_AIR, 0.0) }) { mut v =>
+            let beside = PROMPT_LEFT + PROMPT_RIGHT + ARROW_HIT + if page_w >= PROMPT_WIDE { 80.0 } else { 12.0 }
+            v.text("text", ui.tokens.fit(p.draft, cells_in(width - beside, font, mut v), .Right), v.style(ui.Style { color: .Some(paper(look.light)), font }))
+        }
+        return
+    }
+    let style = v.style(ui.Style { bg: .Some(bg(look.light)), color: .Some(if p.draft.is_empty() { hint(look.light) } else { paper(look.light) }), font })
+    v.field("q", "Describe how to edit the text", p.draft, ui.FieldSpec { h: .Fixed(BOX_LINE), style }, |move text| Msg.Ai(.Write { text }))
+    if p.found is .Some(found) { name_field("Describe how to edit the text. ${found.provider.name()} gets the selection and the document", mut v) }
+    for s in app.config.shortcuts { if s.keys is .Some(keys) && !(ui.edit_key(keys.key, keys.mods) is .Pass) { v.on_key(keys.key, keys.mods, Msg.Do(s.command)) } }
+    v.on_key(.Escape, ui.Mods {}, Msg.Ai(.Cancel))
+    for mods in [ui.Mods {}, ui.Mods { shift: true }] { v.on_key(.Tab, mods, Msg.Ai(.Arrow { on: true })) }
+    // One that is only held down may be from before the user saw who gets the text.
+    v.on_input(|move ev| match ev.kind {
+        .Key { key: .Enter, repeat } if ev.mods == (ui.Mods {}) => if repeat { .Take } else { .Send(Msg.Ai(.Send)) }
+        // `ui` clears the field. What was there before may not have come here, see `put_mark`.
+        .Composing { text, .. } if text.is_empty() => .Send(Msg.Ai(.Composed))
+        // By a press elsewhere. What is typed behind that is still for the field.
+        .Blur => .Send(Msg.Ai(.Left))
+        // Only the innermost of the box gets that.
+        .Wheel { dy, .. } => .Send(Msg.Ai(.Roll { dy }))
+        _ => .Pass
+    })
+}
+
+/// Has a screen reader call the field that was just declared by another name than the hint
+/// that is in there while it is empty. `ui` has that only for fields of its own kind.
+priv fn name_field(name: str, mut v: ui.View<Msg>) {
+    let at = v.decl.bytes.len().to_u32()
+    std.buf.push_str(mut v.decl.bytes.items, name)
+    v.decl.marks[v.decl.marks.len() - 1].field_label = .Some((at, name.len().to_u32()))
+}
+
+priv fn draw_arrow(p: shrike.state.AiEdit, light: bool, mut v: ui.View<Msg>) {
+    let is_on = p.can_send()
+    let face = ui.Style { radius: ARROW / 2.0, bg: .Some(if is_on { strong(light) } else { sel(light) }) }
+    if is_on { face.hover_bg = .Some(link(light)) }
+    if is_on && p.on_arrow { face.bg = .Some(link(light)) }
+    v.row("go", ui.Box { w: .Fixed(ARROW_HIT), h: .Fixed(ARROW_HIT), align: .Center, justify: .Center }) { mut v =>
+        if is_on {
+            v.on_click(Msg.Ai(.Send))
+            v.on_key(.Escape, ui.Mods {}, Msg.Ai(.Cancel))
+            for mods in [ui.Mods {}, ui.Mods { shift: true }] { v.on_key(.Tab, mods, Msg.Ai(.Arrow { on: false })) }
+        }
+        v.describe(if is_on { 0u8 } else { ui.DISABLED }, "Apply edit")
+        v.row("face", ui.Box { w: .Fixed(ARROW), h: .Fixed(ARROW), align: .Center, justify: .Center, style: v.style(ui.Style { inherit_hover: true, ..face }) }) { mut v =>
+            v.system_symbol("sign", "arrow.up", 16.0, 14.0, 2, .Color { color: if is_on { bg(light) } else { hint(light) } })
+            v.decorative()
+        }
+    }
+    // That `on_click` is for the keys only. One that is held down may be from before the user
+    // saw who gets the text.
+    if is_on {
+        v.on_input(|move ev| match ev.kind {
+            .Down { button: .Left, .. } => .Send(Msg.Ai(.Hold))
+            .Up { button: .Left } if ev.x >= 0.0 && ev.y >= 0.0 && ev.x < ev.rect.w && ev.y < ev.rect.h => .Send(Msg.Ai(.Press))
+            .Up { .. } => .Take
+            .Key { key: .Enter | .Space, repeat: true } => .Take
+            .Blur => .Send(Msg.Ai(.Left))
+            .Wheel { dy, .. } => .Send(Msg.Ai(.Roll { dy }))
+            _ => .Pass
+        })
+    }
+}
+
+/// Goes round while the program works, unless the user wants less motion.
+priv fn draw_ring(app: shrike.state.App, mut v: ui.View<Msg>) {
+    let light = app.look().light
+    let still = app.scrollbar.wish.still
+    v.row("ring", ui.Box { w: .Fixed(ARROW_HIT), h: .Fixed(ARROW_HIT), align: .Center, justify: .Center }) { mut v =>
+        v.canvas("turn", ui.Size { w: 16.0, h: 16.0 }) { mut ctx, _time =>
+            let middle = ui.canvas.Pt.new(8.0, 8.0)
+            ctx.arc(middle, 7.0, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 2.0, ink: sel(light) })
+            ctx.arc(middle, 7.0, 0.0, 1.5708, ui.canvas.StrokeStyle { width: 2.0, ink: link(light), drift: if still { .Still } else { .Spin { rad_per_s: 7.0 } } })
+        }
+        v.decorative()
+    }
+}

@@ -140,6 +140,9 @@ pub fn Document.shifts_to_file(d: Document) -> Vec<Shift> needs { std.sys.Fs } {
     shifts_of(by_lines(move patch))
 }
 
+/// Whether its file is there and is text.
+pub fn Document.is_on_disk(d: Document) -> bool needs { std.sys.Fs } { on_disk(d) is .Text(_) }
+
 /// What the document's file holds now. An untitled one has none.
 priv fn on_disk(d: Document) -> OnDisk needs { std.sys.Fs } {
     let .Some(path) = d.file.path else { return OnDisk.Missing }

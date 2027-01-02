@@ -114,8 +114,8 @@ priv fn x_of(r: shrike.layout.SourceRow, at: u64, look: shrike.state.Look, mut v
 }
 
 /// Of its rows it paints those in `part`, from where to where.
-/// While the `field` for the language is open, the caret is there.
-priv fn paint_editor(e: shrike.document.Editor, layout: EditorLayout, part: (f32, f32), language: str, field: Option<view shrike.state.LanguageField>, look: shrike.state.Look, width: f32, mut v: ui.View<Msg>) {
+/// While the `field` for the language is open, or the prompt, the caret is there.
+priv fn paint_editor(e: shrike.document.Editor, layout: EditorLayout, part: (f32, f32), language: str, field: Option<view shrike.state.LanguageField>, has_caret: bool, look: shrike.state.Look, width: f32, mut v: ui.View<Msg>) {
     let height = layout.height
     let from = std.slice.partition_point(layout.rows) { r => r.y + r.h <= part.0 }
     let to = std.num.max(std.slice.partition_point(layout.rows) { r => r.y < part.1 }, from)
@@ -126,12 +126,13 @@ priv fn paint_editor(e: shrike.document.Editor, layout: EditorLayout, part: (f32
     let row = layout.rows[layout.caret_row]
     // As tall as the letters ask for, not the whole airy line.
     let tall = std.num.min(row.h, shrike.layout.letter_height(row.size))
-    if field is .None { fill(ui.Rect.new(layout.caret_x, row.y + (row.h - tall) / 2.0, 1.5, tall), strong(look.light), mut v) }
+    if has_caret { fill(ui.Rect.new(layout.caret_x, row.y + (row.h - tall) / 2.0, 1.5, tall), strong(look.light), mut v) }
     if e.ime is .Some(text) { paint_composition(text, style_at(row, e.sel.caret), row, layout.caret_x, look, mut v) }
     v.stack("ed", ui.Box { w: .Fill, h: .Fixed(height) }) { mut v =>
         if e.is_code() { draw_strip(language, .Some(e.block), field, shrike.layout.STRIP_H * look.scale, look, mut v) }
         // Marks where the caret is, for scrolling to it.
         v.col("caret", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: layout.caret_x, top: row.y } }) { mut v => v.spacer("at", .Fixed(1.0), .Fixed(row.h)) }
+        if e.has_selection() { mark_picked(e, layout, rows, look, mut v) }
         for k in 0..layout.gaps.len() { leave_out("skipped${k}", layout.gaps[k].0, layout.gaps[k].1, mut v) }
         place_emoji(rows, mut v)
         place_bars(rows, look.light, mut v)
@@ -140,6 +141,31 @@ priv fn paint_editor(e: shrike.document.Editor, layout: EditorLayout, part: (f32
         if to < layout.rows.len() { leave_out("below", layout.rows[to].y, height - layout.rows[to].y, mut v) }
         if field is .Some(l) { draw_languages(l, look, mut v) }
     }
+}
+
+/// What is selected in the editor `around`, from its first row to its last.
+pub fn picked_id(around: ui.Id) -> ui.Id { around.child("ed").child("picked").child("at") }
+
+/// Marks that, for what is placed beside it. It begins where the leftmost of the drawn
+/// `rows` does.
+priv fn mark_picked(e: shrike.document.Editor, layout: EditorLayout, rows: [shrike.layout.SourceRow], look: shrike.state.Look, mut v: ui.View<Msg>) {
+    let (lo, hi) = e.span()
+    // The caret may be in a row of which nothing is selected.
+    let row = layout.rows[layout.caret_row]
+    let (top, bottom) = (row.y, row.y + row.h)
+    for r in layout.rows {
+        if r.end < lo || r.start >= hi { continue }
+        top = std.num.min(top, r.y)
+        bottom = std.num.max(bottom, r.y + r.h)
+    }
+    // Of an editor over several blocks each has a part of the selection.
+    for (y, h) in layout.gaps {
+        top = std.num.min(top, y)
+        bottom = std.num.max(bottom, y + h)
+    }
+    let left = layout.caret_x
+    for r in rows { if std.num.max(lo, r.start) < std.num.min(hi, r.end) { left = std.num.min(left, x_of(r, std.num.max(lo, r.start), look, mut v)) } }
+    v.col("picked", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left, top } }) { mut v => v.spacer("at", .Fixed(1.0), .Fixed(std.num.max(bottom - top, 0.0))) }
 }
 
 /// Marks where rows are not drawn, from `y` on and `h` tall: see `row_gap_id` and

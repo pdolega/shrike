@@ -1,0 +1,190 @@
+// What the command line tools are asked, and what counts as an answer.
+namespace shrike.tests
+
+const CLAUDE_INIT: str = "{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[],\"mcp_servers\":[],\"apiKeySource\":\"none\"}\n"
+
+fn done(out: str, code: i32 = 0, err: str = "") -> shrike.ai.Output { shrike.ai.Output { code, out: out.clone(), err: err.clone() } }
+/// What Claude writes when the model says `said`.
+fn claude_says(said: str) -> str { "${CLAUDE_INIT}{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\"},{\"type\":\"text\"}]}}\n{\"type\":\"rate_limit_event\"}\n${claude_ends(said)}" }
+fn claude_ends(said: str) -> str { "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":${std.json.encode(said)},\"stop_reason\":\"end_turn\",\"permission_denials\":[]}\n" }
+/// And Codex.
+fn codex_says(said: str) -> str { "{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n${codex_item(said)}{\"type\":\"turn.completed\"}\n" }
+fn codex_item(said: str) -> str { "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":${std.json.encode(said)},\"phase\":\"final_answer\"}}\n" }
+/// The new text for `selection`, or why there is none.
+fn answer_of(p: shrike.ai.Provider, o: shrike.ai.Output, selection: str = "old") -> str {
+    match try p.read_answer(o, selection) {
+        .Ok(text) => text
+        .Err(why) => "! ${"${why}".replace("Problem.", "")}"
+    }
+}
+/// The same for just the text that the model said, which both have to treat alike.
+fn taken(said: str, selection: str = "old") -> str needs { std.test.Asserts } {
+    let a = answer_of(.Claude, done(claude_says(said)), selection)
+    std.test.assert_eq("Codex, ${said}", answer_of(.Codex, done(codex_says(said)), selection), a)
+    a
+}
+fn replacement(text: str) -> str { "{\"replacement\":${std.json.encode(text)}}" }
+
+test "the answer is one JSON object with the new text and nothing else" {
+    assert taken(replacement("new")) == "new" && taken(" ${replacement("a \"b\"\n\n- ż 🦅")}\n") == "a \"b\"\n\n- ż 🦅"
+    for said in ["", "new", "Here: ${replacement("new")}", "```json\n${replacement("new")}\n```", "${replacement("new")} ${replacement("new")}", "[\"new\"]", "\"new\"", "{}", "{\"replacement\":1}", "{\"replacement\":null}", "{\"text\":\"new\"}", "{\"replacement\":\"new\",\"why\":\"\"}", "{\"replacement\":\"a\",\"replacement\":\"b\"}"] { std.test.assert_eq(said, taken(said), "! NoAnswer") }
+}
+test "new text that does not belong in a document is refused" {
+    for text in ["", " \n", "a\0b", "a\u{1b}[0m", "a\u{7f}", "a".repeat(64 * 1024 + 1)] { assert taken(replacement(text)) == "! NoAnswer" }
+    assert taken(replacement("a\tb\nc")) == "a\tb\nc" && taken(replacement("a".repeat(64 * 1024))).len() == 64 * 1024
+    // Unicode has more that cannot be seen.
+    for text in ["\u{a0}", " \u{2003}\n", "\u{200b}", "\u{feff}", "a\u{85}b", "a\u{9b}31m"] { assert taken(replacement(text)) == "! NoAnswer" }
+    assert taken(replacement("a\u{a0}b")) == "a\u{a0}b"
+    // Line ends become those of every open document.
+    assert taken(replacement("a\r\nb\rc")) == "a\nb\nc"
+}
+test "the new text begins and ends with the same blanks as the old" {
+    assert taken(replacement("  new\n"), "  old\n") == "  new\n"
+    for text in ["new\n", "  new", "   new\n", "  new\n\n", "\tnew\n"] { assert taken(replacement(text), "  old\n") == "! NoAnswer" }
+    assert taken(replacement("new\n"), "old") == "! NoAnswer"
+    assert taken(replacement("\u{a0}new\u{3000}"), "\u{a0}old\u{3000}") == "\u{a0}new\u{3000}"
+    for text in ["new", " new\u{3000}", "\u{a0}new"] { assert taken(replacement(text), "\u{a0}old\u{3000}") == "! NoAnswer" }
+}
+test "a fence around everything is only kept when there was one" {
+    for fence in ["```", "~~~", "````"] {
+        assert taken(replacement("${fence}md\nnew\n${fence}")) == "! NoAnswer"
+        assert taken(replacement("${fence}\nnew\n${fence}"), "```\nold\n```") == "${fence}\nnew\n${fence}"
+    }
+    // Two are not one, and a shorter one inside does not end it.
+    for fence in ["```", "~~~"] { assert taken(replacement("${fence}\na\n${fence}\n\nand\n\n${fence}\nb\n${fence}")).ends_with("b\n${fence}") }
+    assert taken(replacement("````\n```\nnew\n```\n````")) == "! NoAnswer"
+    // One inside of it is text like any other.
+    assert taken(replacement("see\n\n```\nnew\n```")) == "see\n\n```\nnew\n```"
+}
+test "Claude has to say that it has no tools, and may not try any" {
+    let fine = claude_says(replacement("new"))
+    assert answer_of(.Claude, done(fine)) == "new"
+    for (from, to) in [("\"tools\":[]", "\"tools\":[\"Bash\"]"), ("\"mcp_servers\":[]", "\"mcp_servers\":[{\"name\":\"x\"}]"), ("\"apiKeySource\":\"none\"", "\"apiKeySource\":\"user\""), ("\"tools\":[],", ""), (CLAUDE_INIT.clone(), ""), (CLAUDE_INIT.clone(), "${CLAUDE_INIT}${CLAUDE_INIT}"), ("{\"type\":\"text\"}", "{\"type\":\"tool_use\"}"), ("\"permission_denials\":[]", "\"permission_denials\":[{}]"), ("rate_limit_event", "user"), ("{\"type\":\"rate_limit_event\"}", "{\"type\":\"system\",\"subtype\":\"hook_started\"}")] {
+        assert fine.contains(from)
+        std.test.assert_eq(to, answer_of(.Claude, done(fine.replace(from, to))), "! Unsafe")
+    }
+}
+test "Claude has to finish, once" {
+    let fine = claude_says(replacement("new"))
+    assert answer_of(.Claude, done(fine, 1)) == "! Failed" && answer_of(.Claude, done("")) == "! Failed" && answer_of(.Claude, done(CLAUDE_INIT)) == "! Failed" && answer_of(.Claude, done("${fine}oops")) == "! Failed"
+    assert answer_of(.Claude, done("${fine}${claude_ends(replacement("new"))}")) == "! NoAnswer"
+    assert answer_of(.Claude, done(fine.replace("end_turn", "max_tokens"))) == "! NoAnswer" && answer_of(.Claude, done(fine.replace("end_turn", "refusal"))) == "! NoAnswer"
+}
+test "Claude has to say that nothing went wrong" {
+    let fine = claude_says(replacement("new"))
+    for to in ["\"is_error\":true", "\"is_error\":\"true\"", "\"is_error\":null", "\"x\":1"] { assert answer_of(.Claude, done(fine.replace("\"is_error\":false", to))) == "! Failed" }
+    // It may have had to try again, but not say more afterwards.
+    let retry = "{\"type\":\"system\",\"subtype\":\"api_retry\"}\n"
+    assert answer_of(.Claude, done(fine.replace(CLAUDE_INIT, "${CLAUDE_INIT}${retry}"))) == "new" && answer_of(.Claude, done("${fine}${retry}")) == "! NoAnswer"
+}
+test "what keeps Claude from answering is told by what it says" {
+    for (said, why) in [("You've hit your usage limit · resets 3pm", "Limit"), ("API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)", "Network"), ("There's an issue with the selected model (x). It may not exist", "NoModel"), ("Not logged in · Please run /login", "SignIn"), ("Something new", "Failed")] {
+        let out = claude_says(said).replace("\"is_error\":false", "\"is_error\":true")
+        std.test.assert_eq(said, answer_of(.Claude, done(out, 1)), "! ${why}")
+    }
+}
+test "Codex may think and try again, and nothing else" {
+    let fine = codex_says(replacement("new"))
+    let begun = "{\"type\":\"turn.started\"}\n"
+    for more in ["{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}\n", "{\"type\":\"item.started\",\"item\":{\"type\":\"reasoning\"}}\n", "{\"type\":\"item.completed\",\"item\":{\"type\":\"error\",\"severity\":\"warning\",\"message\":\"x\"}}\n", codex_item("Let me see").replace("final_answer", "commentary")] { std.test.assert_eq(more, answer_of(.Codex, done(fine.replace(begun, "${begun}${more}"))), "new") }
+    for more in ["{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\"}}\n", "{\"type\":\"item.completed\",\"item\":{\"type\":\"web_search\"}}\n", "{\"type\":\"item.started\",\"item\":{\"type\":\"mcp_tool_call\"}}\n", "{\"type\":\"item.completed\",\"item\":{\"type\":\"error\",\"message\":\"x\"}}\n", "{\"type\":\"approval.requested\"}\n"] { std.test.assert_eq(more, answer_of(.Codex, done(fine.replace(begun, "${begun}${more}"))), "! Unsafe") }
+}
+test "Codex has to finish one turn with one message" {
+    let fine = codex_says(replacement("new"))
+    assert answer_of(.Codex, done("")) == "! NoAnswer" && answer_of(.Codex, done("${fine}oops")) == "! Failed" && answer_of(.Codex, done(fine, 1)) == "! Failed"
+    let item = codex_item(replacement("new"))
+    let begun = "{\"type\":\"turn.started\"}\n"
+    for (from, to) in [(item.clone(), "${item}${item}"), (item.clone(), ""), ("${begun}${item}", "${item}${begun}"), (fine.clone(), "${fine}${item}"), (item.clone(), "${item}{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\"}}\n")] { std.test.assert_eq(to, answer_of(.Codex, done(fine.replace(from, to))), "! NoAnswer") }
+    // It has to say which message is the answer.
+    for to in ["\"phase\":\"draft\"", "\"x\":1"] { assert answer_of(.Codex, done(fine.replace("\"phase\":\"final_answer\"", to))) == "! Unsafe" }
+    // An error counts, even if it went on.
+    assert answer_of(.Codex, done(fine.replace(begun, "${begun}{\"type\":\"error\",\"message\":\"failed\"}\n"))) == "! Failed"
+    for line in ["{\"type\":\"thread.started\"}\n", "{\"type\":\"turn.started\"}\n", "{\"type\":\"turn.completed\"}\n"] { for to in ["", "${line}${line}"] { assert answer_of(.Codex, done(fine.replace(line, to))) == "! NoAnswer" } }
+    // Started after it was completed.
+    assert answer_of(.Codex, done("{\"type\":\"thread.started\"}\n{\"type\":\"turn.completed\"}\n${item}${begun}")) == "! NoAnswer"
+    for (said, why) in [("You've hit your usage limit. Upgrade to Plus", "Limit"), ("workspace routing discovery failed", "Network"), ("Something new", "Failed")] {
+        std.test.assert_eq(said, answer_of(.Codex, done("{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"turn.failed\",\"error\":{\"message\":${std.json.encode(said)}}}\n", 1)), "! ${why}")
+    }
+}
+test "only a version like the one that was tried is used" {
+    let (claude, codex) = (shrike.ai.Provider.Claude, shrike.ai.Provider.Codex)
+    for text in ["2.1.358 (Claude Code)\n", "2.1.400 (Claude Code)"] { assert claude.read_version(done(text)) is .None }
+    for text in ["codex-cli 0.180.0\n", "codex-cli 0.180.12"] { assert codex.read_version(done(text)) is .None }
+    for text in ["2.2.0 (Claude Code)", "3.0.0 (Claude Code)"] { assert claude.read_version(done(text)) == .Some(.TooNew) }
+    for text in ["codex-cli 0.181.0", "codex-cli 1.0.0"] { assert codex.read_version(done(text)) == .Some(.TooNew) }
+    for text in ["2.1.357 (Claude Code)", "2.0.999 (Claude Code)", "1.9.9 (Claude Code)", "", "Claude", "2.1 (Claude Code)", "2.1.358", "2.1.358-beta (Claude Code)", "codex-cli 0.180.0"] { assert claude.read_version(done(text)) == .Some(.Unsafe) }
+    for text in ["codex-cli 0.179.9", "codex-cli", "codex-cli 0.x.1", "codex-cli 0.18", "codex-cli 0.180.1-alpha.1", "0.180.0", "other 0.180.0"] { assert codex.read_version(done(text)) == .Some(.Unsafe) }
+    assert claude.read_version(done("2.1.358 (Claude Code)", 1)) == .Some(.Failed)
+}
+test "only a subscription counts as signed in" {
+    let claude = "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\"}"
+    assert shrike.ai.Provider.Claude.read_sign_in(done(claude)) is .None
+    for (from, to) in [("true", "false"), ("claude.ai", "api_key"), ("firstParty", "bedrock"), ("{", "")] { assert shrike.ai.Provider.Claude.read_sign_in(done(claude.replace(from, to))) == .Some(.SignIn) }
+    let codex = "Logged in using ChatGPT\n"
+    assert shrike.ai.Provider.Codex.read_sign_in(done("", 0, codex)) is .None && shrike.ai.Provider.Codex.read_sign_in(done(codex)) is .None
+    for o in [done("", 1, codex), done("", 0, "Not logged in"), done("", 0, "Logged in using an API key - x"), done(""), done(codex, 0, "Logged in using an API key - x"), done("", 0, "${codex}Something else")] { assert shrike.ai.Provider.Codex.read_sign_in(o) == .Some(.SignIn) }
+}
+test "nothing the user wrote is on the command line, and no tool is" {
+    for p in [shrike.ai.Provider.Claude, .Codex] {
+        let line = std.text.join(p.arguments(.Ask, "some-model"), " ")
+        assert !line.contains("--bare") && !line.contains("dangerously")
+    }
+    let claude = shrike.ai.Provider.Claude.arguments(.Ask, "some-model")
+    assert claude[(claude.find_index({ a => a == "--tools" }) ?? 0) + 1] == "" && claude[(claude.find_index({ a => a == "--model" }) ?? 0) + 1] == "some-model"
+    for flag in ["--safe-mode", "--restricted", "--strict-mcp-config", "--no-session-persistence"] { assert claude.contains(flag) }
+    assert !shrike.ai.Provider.Claude.arguments(.Ask, "default").contains("--model")
+    let codex = shrike.ai.Provider.Codex.arguments(.Ask, "default")
+    for flag in ["--ignore-user-config", "--ephemeral", "--strict-config", "read-only", "model_catalog_json=\"<models>\"", "shell_tool", "-"] { assert codex.contains(flag) }
+}
+test "the request keeps the three texts apart, whatever is in them" {
+    let v = std.json.Value.parse(shrike.ai.request("say \"hi\"", "a\n\"}", "ż\ta\n\"}"))?
+    for (key, text) in [("instruction", "say \"hi\""), ("selection", "a\n\"}"), ("document", "ż\ta\n\"}")] { assert v.get_view(key) is .Some(t) && t.as_str() == .Some(text.clone()) }
+}
+test "Codex gets the one model without its tools and with our rules" {
+    let all = "{\"models\":[{\"slug\":\"b\",\"priority\":2,\"visibility\":\"list\"},{\"slug\":\"a\",\"priority\":1,\"visibility\":\"list\",\"shell_type\":\"shell_command\",\"apply_patch_tool_type\":\"freeform\",\"base_instructions\":\"You are a coding agent\",\"tool_mode\":\"code\",\"new_tool\":true,\"context_window\":9},{\"slug\":\"h\",\"priority\":0,\"visibility\":\"hide\"}]}"
+    let list = shrike.ai.text_only_models(done(all), "default")?
+    let v = std.json.Value.parse(list)?
+    assert v.get_view("models") is .Some(models) && models.len() == 1 && list.contains("\"slug\":\"a\"") && list.contains("\"context_window\":9")
+    assert list.contains("\"shell_type\":\"disabled\"") && list.contains("\"apply_patch_tool_type\":null") && list.contains("\"base_instructions\":\"You edit Markdown.")
+    for gone in ["coding agent", "shell_command", "freeform", "new_tool"] { assert !list.contains(gone) }
+    // Another one only when it is asked for, also one that is not listed.
+    assert shrike.ai.text_only_models(done(all), "h")?.contains("\"slug\":\"h\"")
+    for (o, wanted, why) in [(done(all), "x", shrike.ai.Problem.NoModel), (done("{}"), "default", .Unsafe), (done("{\"models\":[]}"), "default", .Unsafe), (done("?"), "default", .Unsafe), (done(all, 1), "default", .Failed)] { assert (try shrike.ai.text_only_models(o, wanted)) == .Err(why) }
+}
+test "what went wrong says what to do about it" {
+    let p = shrike.ai.Provider.Codex
+    assert shrike.ai.Problem.Missing.text(p, 60) == "Codex CLI not found. Check ai_codex_bin." && shrike.ai.Problem.SignIn.text(p, 60) == "Sign in with codex login in Terminal, then retry."
+    assert shrike.ai.Problem.SignIn.text(.Claude, 60).contains("claude auth login") && shrike.ai.Problem.TimedOut.text(p, 45) == "Timed out after 45 s. Press Enter to retry."
+}
+test "a line that says the same thing twice is no answer" {
+    let (claude, codex) = (claude_says(replacement("new")), codex_says(replacement("new")))
+    let other = std.json.encode(replacement("first"))
+    for (p, fine, from, to) in [
+        (shrike.ai.Provider.Claude, claude.clone(), "\"stop_reason\":", "\"stop_reason\":\"max_tokens\",\"stop_reason\":")
+        (.Claude, claude.clone(), "\"result\":\"{", "\"result\":${other},\"result\":\"{")
+        (.Claude, claude.clone(), "\"stop_reason\":\"end_turn\"", "\"stop_reason\":\"end_turn\",\"stop_reason\":\"max_tokens\"")
+        (.Codex, codex.clone(), "\"phase\":", "\"phase\":\"draft\",\"phase\":")
+        (.Codex, codex.clone(), "\"text\":", "\"text\":${other},\"text\":")
+    ] {
+        assert fine.contains(from)
+        std.test.assert_eq(to, answer_of(p, done(fine.replace(from, to))), "! Failed")
+    }
+}
+test "after Codex is done nothing may follow, and it may only try again before it answers" {
+    let fine = codex_says(replacement("new"))
+    let again = "{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}\n"
+    let warning = "{\"type\":\"item.completed\",\"item\":{\"type\":\"error\",\"severity\":\"warning\",\"message\":\"x\"}}\n"
+    for more in [again.clone(), warning.clone(), "{\"type\":\"turn.started\"}\n"] { assert answer_of(.Codex, done("${fine}${more}")) == "! NoAnswer" }
+    let begun = "{\"type\":\"turn.started\"}\n"
+    for message in ["Reconnecting... 1/5", "Reconnecting... 2/5 (stream closed)"] { assert answer_of(.Codex, done(fine.replace(begun, "${begun}${again.replace("Reconnecting... 1/5", message)}"))) == "new" }
+    for message in ["Reconnecting... failed permanently", "Reconnecting... 1/", "Reconnecting... /5", "Reconnecting... 1/5 gave up", "Reconnecting... 0/0", "Reconnecting... 8/5", "Reconnecting... 8/5 (", "Reconnecting... 1/5 ()", "Reconnecting... 1/5 (stopped) failed permanently", "Reconnecting... 1/5 (stopped) failed permanently (bad)", "Reconnecting... +1/5", "Reconnecting... 1/5 (()", "Reconnecting... 1/5 ( )", "Reconnecting..."] { assert answer_of(.Codex, done(fine.replace(begun, "${begun}${again.replace("Reconnecting... 1/5", message)}"))).starts_with("! ") }
+    assert answer_of(.Codex, done("${warning}${fine}")) == "! Unsafe"
+    // Not once there is an answer.
+    let item = codex_item(replacement("new"))
+    assert answer_of(.Codex, done(fine.replace(item, "${item}${again}"))).starts_with("! ")
+}
+test "what is only code inside of a fence does not end it" {
+    for text in ["~~~md\n    ~~~\nx\n~~~", "~~~md\n\t~~~\nx\n~~~", "~~~md\n~~~\u{a0}\nx\n~~~", "~~~md\n~~~\u{200b}\nx\n~~~", "```\nx\n``` \t", "  ```\nx\n   ```  ", "```\nx\n~~~\n```"] { std.test.assert_eq(text, taken(replacement(text), if text.starts_with(" ") { "  old  " } else { "old" }), "! NoAnswer") }
+    // Four spaces before the first make it code of another kind.
+    assert taken(replacement("    ```\n    x\n    ```"), "    old") == "    ```\n    x\n    ```"
+}

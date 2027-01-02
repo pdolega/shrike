@@ -288,13 +288,17 @@ priv fn sync(mut d: Document) {
     let end = std.num.clamp(e.end, start, d.text.len())
     // Caret moves come through here too: only real edits are unsaved work.
     if d.text[start..end] != e.text {
-        splice(mut d, start, end, e.text, e.sel.caret)
+        splice(mut d, start, end, if lacks_line(d, e) { "${e.text}\n" } else { e.text.clone() }, e.sel.caret)
     } else if e.has_selection() {
         d.editor = .Some(move e)
         return
     }
     settle_editor(mut d, move e)
 }
+
+/// Whether `e` is on a code block with no line between its fences. What is typed there
+/// brings one along, or it would run into the closing fence.
+priv fn lacks_line(d: Document, e: Editor) -> bool { e.is_code() && e.start == e.end && e.block < d.blocks.len() && is_closed_fence(d, e.block) && shrike.source.line_start(d.text, content_end(d, e.block)) == e.start }
 
 /// Puts `e`, whose text is in the document at its start, where its caret is now.
 priv fn settle_editor(mut d: Document, move e: Editor) {

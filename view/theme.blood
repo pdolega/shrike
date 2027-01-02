@@ -28,6 +28,15 @@ priv fn strong(light: bool) -> ui.Color { if light { shade(0x161618) } else { sh
 
 priv fn muted(light: bool) -> ui.Color { if light { shade(0x82827F) } else { shade(0x7C7C7A) } }
 
+/// Small text that has to be read.
+priv fn hint(light: bool) -> ui.Color { if light { shade(0x676763) } else { shade(0xA6A6A3) } }
+
+/// What went wrong.
+priv fn warning(light: bool) -> ui.Color { if light { shade(0xA8443F) } else { shade(0xD08782) } }
+
+/// The edge of what has the keyboard: a step from the hairline to the links' colour.
+priv fn focus_edge(light: bool) -> ui.Color { if light { shade(0x859AB8) } else { shade(0x576A86) } }
+
 priv fn faint(light: bool) -> ui.Color { if light { shade(0xAAAAA6) } else { shade(0x585856) } }
 
 priv fn link(light: bool) -> ui.Color { if light { shade(0x3E639B) } else { shade(0x7898C8) } }

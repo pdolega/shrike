@@ -85,7 +85,7 @@ test "the page lists every command with its keys, and those that cannot be chang
         "Next match: Command G", "Previous match: Shift Command G"
         "Read or edit: Command E", "Sidebar: Command 1", "Light or dark: Shift Command L", "Mono or serif: Shift Command F"
         "Larger text: Command Equals", "Smaller text: Command Minus", "Normal size: Command 0", "Keyboard shortcuts: Command Slash"
-        "Bold: Command B", "Italic: Command I", "Previous paragraph: Option Up Arrow", "Next paragraph: Option Down Arrow"
+        "Edit selection with AI…: Command J", "Bold: Command B", "Italic: Command I", "Previous paragraph: Option Up Arrow", "Next paragraph: Option Down Arrow"
     ], "\n"))
     assert caps_of(d, "Save as…") == "⇧ ⌘ S" && caps_of(d, "Previous file") == "⌃ ⇧ ⇥" && caps_of(d, "Smaller text") == "⌘ −" && caps_of(d, "Bold") == "⌘ B"
     assert !is_drawn(d, shrike.view.sheet_list_id().child("changed"))
@@ -114,9 +114,9 @@ test "the keys are those of the config, marked where the user changed them" {
     assert caps_of(d, "Find") == "⇧ ⌘ K" && caps_of(d, "Next file") == "⌥ ⌘ →" && caps_of(d, "Normal size") == "no shortcut"
     assert is_drawn(d, shrike.view.sheet_list_id().child("changed"))
     // The settings are read again while it is open.
-    d.app.configure(shrike.config.parse("find = cmd+j\n"), "")
+    d.app.configure(shrike.config.parse("find = cmd+l\n"), "")
     redraw(mut d)
-    assert has_shortcuts(d) && caps_of(d, "Find") == "⌘ J" && caps_of(d, "Next file") == "⌃ ⇥" && caps_of(d, "Normal size") == "⌘ 0"
+    assert has_shortcuts(d) && caps_of(d, "Find") == "⌘ L" && caps_of(d, "Next file") == "⌃ ⇥" && caps_of(d, "Normal size") == "⌘ 0"
 }
 test "keys are written as macOS writes them" {
     for (keys, caps, spoken) in [
@@ -257,7 +257,7 @@ test "a question about unsaved text comes before the page" {
 }
 test "nothing on the page is cut off or lies over something else, however wide it is" {
     let names = [says.split(": ")[0].clone() for says in listed_shortcuts(shown_shortcuts(configured("one", ""), 900.0, 640.0))]
-    assert names.len() == 28
+    assert names.len() == 29
     for (w, h) in [(260.0f32, 500.0f32), (420.0, 560.0), (560.0, 500.0), (640.0, 640.0), (820.0, 640.0), (1600.0, 900.0)] {
         for bar in [0u64, 100, 210] {
             for config in ["", "zoom_reset = none", "find = ctrl+opt+shift+cmd+pagedown"] {
@@ -282,7 +282,7 @@ test "nothing on the page is cut off or lies over something else, however wide i
     }
 }
 test "the groups, the dots and what they mean" {
-    for config in ["", "find = cmd+j\nsave = cmd+shift+k"] {
+    for config in ["", "find = cmd+l\nsave = cmd+shift+k"] {
         for light in [false, true] {
             let app = configured("one", config)
             app.config.light = light
@@ -342,7 +342,7 @@ test "the menu bar follows the config, each item with its own keys" {
         let _ = AppMenu.choose_headings(std.bytes.of_str(""), mut out)
         let _ = shrike.app.Mac.asked()
         let app = showing("one")
-        for (config, shows) in [("", "cmd+shift+o | cmd+/"), ("keyboard_shortcuts = f1", "cmd+shift+o | F704"), ("keyboard_shortcuts = f1\njump_to_heading = cmd+j", "cmd+j | F704"), ("jump_to_heading = cmd+j", "cmd+j | cmd+/")] {
+        for (config, shows) in [("", "cmd+shift+o | cmd+/"), ("keyboard_shortcuts = f1", "cmd+shift+o | F704"), ("keyboard_shortcuts = f1\njump_to_heading = cmd+shift+j", "cmd+shift+j | F704"), ("jump_to_heading = cmd+shift+j", "cmd+shift+j | cmd+/")] {
             app.configure(shrike.config.parse(config), "")
             shrike.app.show_keys(app)
             let buf = std.bytes.Bytes.zeroed(100)
@@ -483,7 +483,7 @@ test "the word count stays as long as there is room for it" {
 }
 test "the keys of the menu item come in their turn among the others" {
     provide { shrike.app.Mac, AppMenu, ui.WindowHost, std.sys.MemFs, ui.desktop.Host.Memory } {
-        for (keys, ch) in [("cmd+/", 47u32), ("cmd+plus", 43), ("cmd+j", 106), ("cmd+enter", 13)] {
+        for (keys, ch) in [("cmd+/", 47u32), ("cmd+plus", 43), ("cmd+l", 108), ("cmd+enter", 13)] {
             let app = configured("one", "keyboard_shortcuts = ${keys}")
             let h = windowed(move app)
             defer h.r.close()
@@ -618,13 +618,13 @@ test "a link that was pressed when the page opened is not followed" {
 }
 test "a narrow page has its dots, and a screen reader says each line once" {
     for w in [420.0f32, 1000.0] {
-        let d = shown_shortcuts(configured("one", "find = cmd+j\nzoom_reset = none\nsidebar = on\nsidebar_width = 210"), w, 560.0)
+        let d = shown_shortcuts(configured("one", "find = cmd+l\nzoom_reset = none\nsidebar = on\nsidebar_width = 210"), w, 560.0)
         let columns = shrike.view.sheet_list_id().child("columns")
         let (find, normal) = (columns.index(0).index(1).index(3), columns.index(1).index(0).index(6))
         assert text_of(d, find.child("name")) == "Find" && text_of(d, normal.child("name")) == "Normal size"
         let (find_keys, normal_keys) = if w < 500.0 { (find.child("below"), normal.child("below")) } else { (find, normal) }
         assert is_drawn(d, find_keys.child("dot")) && is_drawn(d, normal_keys.child("dot"))
-        assert d.w.a11y.speak(find.child("name")).contains("Command J, changed in your config")
+        assert d.w.a11y.speak(find.child("name")).contains("Command L, changed in your config")
         assert d.w.a11y.speak(find_keys.child("keys").index(0).child("face").child("cap")).is_empty()
         assert is_drawn(d, normal_keys.child("none")) && d.w.a11y.speak(normal_keys.child("none")).is_empty()
     }

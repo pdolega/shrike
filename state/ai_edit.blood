@@ -1,0 +1,478 @@
+/// The prompt that has the selected text rewritten: from Cmd+J to the new text, or to
+/// closing it without a trace.
+namespace shrike.state
+
+pub struct AiEdit {
+    /// What is to be rewritten: the file, which version of its text, and the selection as
+    /// the user made it. As soon as one of them is another, there is nothing to put the
+    /// answer into.
+    pub file: u64
+    pub version: u64
+    pub selection: (u64, u64)
+    /// The program that does it, and where it is; `.None` until that was looked up.
+    pub found: Option<AiProgram> = .None
+    /// The settings were read again since: it is looked up anew, and may become another one.
+    pub is_stale: bool = false
+    /// It was on screen. Before that, the last one may still be what a press is for.
+    pub is_shown: bool = false
+    /// What the user wrote so far.
+    pub draft: str = ""
+    /// The number of the request that is under way. The loop starts it, and ends it as soon
+    /// as this is another one: nothing that comes later is let in.
+    pub asked: Option<u64> = .None
+    /// Why there is no new text, or what is in the way of asking.
+    pub problem: str = ""
+    /// The arrow has the keyboard, not the field.
+    pub on_arrow: bool = false
+    /// Something in the draft may have been lost: the user has to look at it before it is sent.
+    pub may_lack: bool = false
+    /// That is what `problem` says, and it stays until they can have seen that.
+    pub is_told: bool = false
+    /// When the user asked, by the clock of `child.m`; 0 for just now.
+    pub sent: u64 = 0
+}
+
+/// `is_there` once it was seen there. Until then it is only where it ought to be.
+@derive(Eq, Show)
+pub struct AiProgram { pub provider: shrike.ai.Provider, pub path: str, pub is_there: bool = true }
+
+/// Where the prompt is on the page, from its upper left corner.
+@derive(Copy, Eq, Show)
+pub struct PromptPlace { pub x: f32, pub y: f32 }
+
+/// A place in the window where the user saw the prompt. What came before the mark with this
+/// number was for the places before.
+@derive(Copy)
+pub struct ShownPrompt { pub mark: u32, pub box: ui.Rect }
+
+/// The selection on the page as it is scrolled now, and the row with the caret.
+@derive(Copy, Show)
+pub struct PickedArea {
+    pub left: f32
+    pub top: f32
+    pub bottom: f32
+    pub caret_top: f32
+    pub caret_bottom: f32
+}
+
+pub const SELECT_FIRST: str = "Select text to edit"
+pub const TEXT_CHANGED: str = "Text changed. Select it again."
+pub const FILE_GONE: str = "This file is gone from disk. Save it first"
+pub const CANNOT_OPEN: str = "The prompt could not open. Try again"
+pub const NO_CHANGES: str = "No changes"
+pub const APPLIED: str = "Applied · ⌘Z to undo"
+pub const CANCELED: str = "Canceled · text unchanged"
+
+/// Free space between the prompt and the selection, and between it and the page's edges.
+priv const BESIDE_ROWS: f32 = 7.0
+priv const FROM_SIDE: f32 = 12.0
+priv const FROM_EDGE: f32 = 6.0
+
+/// For how many turns what is typed waits for the prompt at most.
+priv const MOST_OPENING: u32 = 30
+
+/// From now on input is early, see `ai_early`. A mark that is under way is for something else.
+priv fn App.expect_early(mut app: App) {
+    app.ai_early = true
+    app.ai_mark += 1
+    app.ai_early_mark = app.ai_mark
+    app.take_press_back()
+}
+
+/// The same when there is no prompt, as the user does not know yet. Unless they were about to
+/// be told so before: then the mark that is under way for that will do, and what they type
+/// behind it is for the text.
+priv fn App.expect_no_prompt(mut app: App) { if !app.ai_early { app.expect_early() } }
+
+/// Nothing is sent for a press on the arrow that has not done so yet.
+pub fn App.take_press_back(mut app: App) {
+    app.ai_hold = false
+    app.ai_press = false
+}
+
+/// Whether the loop has to put the mark behind the input that waits.
+pub fn App.awaits_mark(app: App) -> bool { app.ai_early || app.ai_press || app.ai_wait_mark > app.ai_caught || app.sidebar_mark > 0 || app.has_moved() }
+
+/// Nobody waits for the marks that were asked for so far, so they need not come.
+pub fn App.drop_marks(mut app: App) { if !app.awaits_mark() && !app.is_asking() { app.ai_caught = app.ai_mark } }
+
+/// The mark to come before the request goes on: what the user did until now may end it.
+pub fn App.wait_for_input(mut app: App) -> u32 {
+    app.ai_mark += 1
+    app.ai_wait_mark = app.ai_mark
+    app.ai_drained = .None
+    app.ai_mark
+}
+
+/// Whether there is a request, or a press on the arrow that is to start one.
+pub fn App.is_asking(app: App) -> bool { app.ai_edit is .Some(p) && (p.asked is .Some(_) || app.ai_hold || app.ai_press) }
+
+/// The prompt is somewhere else than where a press that comes now may have been for.
+pub fn App.has_moved(app: App) -> bool { app.ai_shown.len() > 1 }
+
+/// The user sees the prompt in `box` now. True when that is another place than before.
+pub fn App.show_prompt(mut app: App, box: ui.Rect) -> bool {
+    let is_first = app.ai_edit is .Some(p) && !p.is_shown
+    if is_first { on_prompt(mut app) { mut p => p.is_shown = true } }
+    let n = app.ai_shown.len()
+    if n > 0 && app.ai_shown[n - 1].box == box { return false }
+    // The last prompt was gone before this one came, and its own mark tells when nobody can
+    // still mean that.
+    let is_other = is_first && app.ai_early
+    if n > 0 && !is_other { app.ai_mark += 1 }
+    app.ai_shown.push(ShownPrompt { mark: if is_other { app.ai_early_mark } else { app.ai_mark }, box })
+    n > 0
+}
+
+/// Nothing can arrive at the places that were over any more. True when there were some.
+pub fn App.forget_places(mut app: App) -> bool { !std.mem.take(mut app.ai_gone).is_empty() }
+
+/// All that came before `mark` is here. An input method that `is_composing` behind a press
+/// on the arrow takes that back.
+pub fn App.caught_up(mut app: App, mark: u32, is_composing: bool) {
+    app.ai_caught = std.num.max(app.ai_caught, mark)
+    let from: u64 = 0
+    while from + 1 < app.ai_shown.len() && app.ai_shown[from + 1].mark <= mark { from += 1 }
+    if from > 0 {
+        for i in 0..from { app.ai_gone.push(app.ai_shown[i]) }
+        app.ai_shown = app.ai_shown[from..].to_vec()
+    }
+    if mark >= app.ai_early_mark {
+        app.ai_early = false
+        on_prompt(mut app) { mut p => if p.is_told {
+            p.may_lack = false
+            p.is_told = false
+        } }
+    }
+    if app.ai_edit is .None && !app.ai_early { app.ai_shown.clear() }
+    if is_composing { app.take_press_back() }
+    if !app.ai_press || mark < app.ai_press_mark { return }
+    app.send_ai_edit()
+    app.take_press_back()
+}
+
+/// The pointer is down on the arrow. The field has the keyboard all the while: an input
+/// method may go on in there.
+pub fn App.hold_ai_arrow(mut app: App) {
+    app.set_ai_arrow(false)
+    app.ai_hold = !app.ai_early && !app.is_composing && !app.has_moved()
+}
+
+/// It was let go there.
+pub fn App.press_ai_arrow(mut app: App) {
+    if !std.mem.replace(mut app.ai_hold, false) { return }
+    app.ai_press = true
+    app.ai_mark += 1
+    app.ai_press_mark = app.ai_mark
+}
+
+/// Whether the keys behind the one that opened the prompt have to wait: they are for its
+/// field, which `is_ready` once it has the keyboard. Not forever, as that may never come.
+/// Then they are early, see `ai_early`.
+pub fn App.waits_for_prompt(mut app: App, is_ready: bool) -> bool {
+    if app.ai_opening == 0 { return false }
+    app.ai_opening -= 1
+    // It is closed already, which was told.
+    if app.ai_edit is .None {
+        app.ai_opening = 0
+        return false
+    }
+    if !is_ready && app.ai_opening > 0 { return true }
+    app.ai_opening = 0
+    app.expect_early()
+    if !is_ready { app.close_ai_edit(CANNOT_OPEN) }
+    false
+}
+
+/// Opens the prompt for the selected text, or says why not. While one is open, its field
+/// only gets the keyboard again.
+pub fn App.open_ai_edit(mut app: App) {
+    if app.leaving is .Some(_) { return }
+    if app.ai_edit is .Some(_) { return app.set_ai_arrow(false) }
+    // An input method is not done with the text yet.
+    if app.file().doc.editor is .Some(e) && e.ime is .Some(_) { return }
+    app.close_boxes()
+    let ix = app.active
+    app.files[ix].close_language()
+    app.files[ix].dragging = false
+    app.files[ix].pressed = .None
+    app.files[ix].scroll.wait_for_focus()
+    let why = app.no_ai_edit()
+    if !why.is_empty() {
+        app.expect_no_prompt()
+        return app.say_ai(why)
+    }
+    let f = app.file()
+    let prompt = AiEdit { file: f.id, version: f.doc.version, selection: f.doc.selection() ?? (0, 0) }
+    // One box at a time, also for that of finding.
+    app.back_to_find = .No
+    app.files[ix].find = .None
+    app.files[ix].in_find = false
+    app.files[ix].scroll.to_prompt = .Some(0)
+    app.box_caret = FieldCaret {}
+    app.ai_area = .None
+    app.ai_tall = 0.0
+    app.is_composing = false
+    // `ai_early` stays until the field is there, and with it where the last prompt was: this
+    // may come to nothing, too.
+    if !app.ai_early { app.ai_shown.clear() }
+    app.ai_opening = MOST_OPENING
+    app.ai_near = true
+    app.ai_edit = .Some(move prompt)
+    app.say_ai("")
+    app.queue(.FindAi)
+}
+
+/// Has the footer say `what`, before anything else there and not for long.
+pub fn App.say_ai(mut app: App, what: str) {
+    app.ai_notes += 1
+    app.status = what.clone()
+    app.ai_note = what.clone()
+}
+
+/// What is in the way of rewriting what is selected, "" when nothing is.
+priv fn App.no_ai_edit(app: App) -> str {
+    let f = app.file()
+    let .Some((from, to)) = f.doc.selected_part() else { return SELECT_FIRST.clone() }
+    if shrike.ai.is_blank(f.doc.text[from..to].clone()) { return SELECT_FIRST.clone() }
+    if f.doc.file.conflict { return "Another program changed this file. Choose a version first" }
+    if app.config.ai.is_wrong { return "Correct the AI settings in Settings…, then reload them" }
+    if app.config.ai.provider == .Off { return "Set ai_provider in Settings…" }
+    if to - from > shrike.ai.MOST_SELECTED { return "Select less text, ${shrike.ai.MOST_SELECTED / 1024} KB at most" }
+    if f.doc.text.len() > shrike.ai.MOST_DOCUMENT { return "This file is too long to edit with AI, ${shrike.ai.MOST_DOCUMENT / 1024} KB at most" }
+    ""
+}
+
+/// Closes the prompt and says why, if there is a reason. The text and its selection stay
+/// as they are, and get the keyboard back.
+pub fn App.close_ai_edit(mut app: App, why: str = "") {
+    let Option.Some(p) = std.mem.replace(mut app.ai_edit, .None) else { return }
+    app.say_ai(why)
+    app.take_press_back()
+    // The user does not know yet, unless they did it: then `ai_early` is taken back.
+    if p.is_shown { app.expect_early() } else { app.expect_no_prompt() }
+    if app.find_file(p.file) is .Some(ix) { app.files[ix].scroll.wait_for_focus() }
+}
+
+/// Closes it when what it is about is not what is on the page any more.
+pub fn App.check_ai_edit(mut app: App) {
+    let .Some(p) = app.ai_edit else { return }
+    let f = app.file()
+    if f.id != p.file || f.reading || app.leaving is .Some(_) { return app.close_ai_edit() }
+    if f.doc.version != p.version || f.doc.selection() != .Some(p.selection) || f.doc.file.conflict { app.close_ai_edit(TEXT_CHANGED) }
+}
+
+/// Changes the open prompt, if there is one.
+priv fn on_prompt(mut app: App, change: |mut AiEdit| -> ()) {
+    let Option.Some(p) = std.mem.replace(mut app.ai_edit, .None) else { return }
+    change(mut p)
+    app.ai_edit = .Some(move p)
+}
+
+/// Takes over what is in the field now. It is one line.
+pub fn App.write_ai_draft(mut app: App, text: str) {
+    let line = ui.field_single_line(text)
+    app.take_press_back()
+    on_prompt(mut app) { mut p => if p.asked is .None && p.draft != line {
+        p.draft = line.clone()
+        if !p.is_told { p.problem = "" }
+        p.on_arrow = false
+    } }
+}
+
+/// The keyboard goes to the arrow, or to the field.
+pub fn App.set_ai_arrow(mut app: App, on: bool) {
+    // What comes next may still be from an input method, and for the field.
+    let is_pressed = app.ai_hold || app.ai_press || app.is_composing
+    app.take_press_back()
+    on_prompt(mut app) { mut p => p.on_arrow = on && !is_pressed && p.can_send() }
+    app.files[app.active].scroll.wait_for_focus()
+}
+
+/// The user went back into the field by themselves, which has the keyboard already.
+pub fn App.leave_ai_arrow(mut app: App) { on_prompt(mut app) { mut p => p.on_arrow = false } }
+
+/// Whether there is something to send, and somebody to send it to.
+pub fn AiEdit.can_send(p: AiEdit) -> bool { p.asked is .None && p.found is .Some(_) && !p.is_stale && !shrike.ai.is_blank(p.draft) }
+
+/// Asks for the new text; the loop takes it from there.
+pub fn App.send_ai_edit(mut app: App) {
+    let .Some(p) = app.ai_edit else { return }
+    // Nobody has seen yet who gets the text.
+    if !p.can_send() || app.ai_early { return }
+    if app.is_composing { return }
+    if p.may_lack {
+        on_prompt(mut app) { mut p => p.is_told = true }
+        return app.break_ai_edit("Shrike was busy and may have missed a key. Check the text, then press Enter.")
+    }
+    if p.draft.len() > shrike.ai.MOST_INSTRUCTION { return app.fail_ai_edit("Shorten the instruction, ${shrike.ai.MOST_INSTRUCTION / 1024} KB at most.") }
+    let id = app.next_ask
+    let now = app.ai_clock
+    app.next_ask += 1
+    on_prompt(mut app) { mut p => {
+        p.asked = .Some(id)
+        p.sent = now
+        p.problem = ""
+        p.on_arrow = false
+    } }
+    app.files[app.active].scroll.wait_for_focus()
+}
+
+/// What was typed for the prompt may not all have come.
+pub fn App.doubt_ai_draft(mut app: App) { on_prompt(mut app) { mut p => p.may_lack = true } }
+
+/// Ends the request, if there is one, and says why. The prompt stays for another try.
+pub fn App.fail_ai_edit(mut app: App, why: str) {
+    app.take_press_back()
+    on_prompt(mut app) { mut p => {
+        p.asked = .None
+        p.problem = why.clone()
+        p.on_arrow = false
+    } }
+    app.files[app.active].scroll.wait_for_focus()
+}
+
+/// The same while there is input that the user meant for the request: none of that sends it again.
+pub fn App.break_ai_edit(mut app: App, why: str) {
+    app.fail_ai_edit(why)
+    app.expect_early()
+}
+
+/// A press on the page closes it, unless that is where the prompt was when it came.
+pub fn App.press_beside_prompt(mut app: App, x: f32, y: f32) {
+    for shown in app.ai_shown {
+        let b = shown.box
+        if x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h { return app.set_ai_arrow(false) }
+    }
+    app.cancel_ai_edit()
+}
+
+/// Shows or hides the sidebar once there is nothing that the user did before, see `move_sidebar`.
+/// Until then a press is for what is still there, like another file, which ends the request.
+pub fn App.toggle_sidebar_later(mut app: App) {
+    app.is_sidebar_due = !app.is_sidebar_due
+    app.ai_mark += 1
+    app.sidebar_mark = app.ai_mark
+}
+
+/// Does that when it is time: no input waits anywhere, as `is_quiet` says. Else it asks for another
+/// mark to look again. True when something changed.
+pub fn App.move_sidebar(mut app: App, is_quiet: bool) -> bool {
+    if app.sidebar_mark == 0 || app.ai_caught < app.sidebar_mark { return false }
+    if !is_quiet {
+        app.ai_mark += 1
+        app.sidebar_mark = app.ai_mark
+        return false
+    }
+    app.sidebar_mark = 0
+    if !std.mem.replace(mut app.is_sidebar_due, false) { return false }
+    app.toggle_sidebar()
+    app.files[app.active].scroll.to_prompt = if app.ai_edit is .Some(_) { .Some(0) } else { .None }
+    true
+}
+
+/// Closes it because the user said so.
+pub fn App.cancel_ai_edit(mut app: App) {
+    let .Some(p) = app.ai_edit else { return }
+    app.close_ai_edit(if p.asked is .Some(_) { CANCELED } else { "" })
+    // What comes next is for the text.
+    app.ai_early = false
+    app.ai_shown.clear()
+    app.files[app.active].scroll.reveal_caret()
+}
+
+/// The user went to another window: nothing should come from here meanwhile.
+pub fn App.pause_ai_edit(mut app: App) {
+    app.take_press_back()
+    if app.ai_edit is .Some(p) && p.asked is .Some(_) { app.break_ai_edit("Stopped when you left the window. Press Enter to retry.") }
+}
+
+/// The settings were read again and may name another program. Nothing goes there before
+/// the user has seen that. Answers why the prompt was closed, if it was.
+pub fn App.recheck_ai_edit(mut app: App, was: shrike.config.AiSettings) -> str {
+    let .Some(p) = app.ai_edit else { return "" }
+    if app.config.ai == was { return "" }
+    let why = app.no_ai_edit()
+    if !why.is_empty() {
+        app.close_ai_edit()
+        return why
+    }
+    // What was in the way before is about the other program.
+    if p.asked is .Some(_) { app.break_ai_edit("The AI settings changed. Press Enter to retry.") } else { app.fail_ai_edit("") }
+    // The field stays, with what was done in it.
+    on_prompt(mut app) { mut p => p.is_stale = true }
+    app.queue(.FindAi)
+    ""
+}
+
+/// The program that was found, or why there is none to use.
+pub fn App.found_ai(mut app: App, found: Option<AiProgram>) {
+    if app.ai_edit is .None { return }
+    if found is .None { return app.close_ai_edit("Install Claude Code or Codex CLI, then retry") }
+    // Nobody has seen yet that it may be another one.
+    if app.ai_edit is .Some(p) && p.is_stale { app.expect_early() }
+    on_prompt(mut app) { mut p => {
+        p.found = found.clone()
+        p.is_stale = false
+    } }
+}
+
+/// Puts the new text for request `id` in place of the selection, as one step to undo.
+/// Whatever came in between, like closing the prompt, has the last word.
+pub fn App.finish_ai_edit(mut app: App, id: u64, text: str) {
+    app.check_ai_edit()
+    let .Some(p) = app.ai_edit else { return }
+    if p.asked != .Some(id) { return }
+    let ix = app.active
+    let .Some((from, to)) = app.files[ix].doc.selected_part() else { return }
+    let is_same = shrike.source.unix_lines(app.files[ix].doc.text[from..to].clone()) == text
+    app.close_ai_edit(if is_same { NO_CHANGES } else { APPLIED })
+    app.ai_early = false
+    app.ai_shown.clear()
+    if !is_same { app.files[ix].doc.replace([(from, to)], text) }
+    app.files[ix].scroll.reveal_caret()
+}
+
+/// Whether the footer tells how an edit went, or what it needs first. It is not for long.
+pub fn App.has_ai_note(app: App) -> bool { app.ai_edit is .None && !app.ai_note.is_empty() && app.status == app.ai_note }
+
+/// What the footer says while the prompt is open: where the text goes.
+pub fn AiEdit.discloses(p: AiEdit) -> str { if p.found is .Some(f) && !p.is_stale { "${f.provider.name()} · selection + document" } else { "" } }
+
+/// To be said aloud when it changes, as the keyboard stays where it is.
+pub fn App.ai_told(app: App) -> str {
+    let .Some(p) = app.ai_edit else { return if app.has_ai_note() { app.status.clone() } else { "" } }
+    // Who would get the text may have changed together with the problem.
+    if p.asked is .Some(_) { "Generating" } else if p.problem.is_empty() { p.discloses() } else { "${p.problem} ${p.discloses()}" }
+}
+
+/// Where a prompt this big goes on a page this big: below the selection, or above it, or
+/// at the edge of the page when there is no room beside it. It never covers the row with
+/// the caret.
+pub fn PromptPlace.beside(at: PickedArea, prompt: ui.Size, page: ui.Size) -> PromptPlace {
+    let x = std.num.max(std.num.min(at.left, page.w - FROM_SIDE - prompt.w), FROM_SIDE)
+    let lowest = std.num.max(page.h - FROM_EDGE - prompt.h, FROM_EDGE)
+    let below = at.bottom + BESIDE_ROWS
+    let above = at.top - BESIDE_ROWS - prompt.h
+    let y = if below <= lowest { std.num.max(below, FROM_EDGE) } else if above >= FROM_EDGE { std.num.min(above, lowest) } else if at.caret_top + at.caret_bottom < page.h { lowest } else { FROM_EDGE }
+    PromptPlace { x, y }
+}
+
+/// Whether that is the same place, as far as anybody can see.
+pub fn PickedArea.is_near(at: PickedArea, was: PickedArea) -> bool {
+    (at.left - was.left).abs() < 0.5 && (at.top - was.top).abs() < 0.5 && (at.bottom - was.bottom).abs() < 0.5 && (at.caret_top - was.caret_top).abs() < 0.5
+}
+
+/// How far to scroll down, or up when negative, for the row with the caret and the prompt
+/// beside it both to be in sight.
+pub fn PickedArea.way_to_show(at: PickedArea, prompt_h: f32, page_h: f32) -> f32 {
+    let room = prompt_h + BESIDE_ROWS + FROM_EDGE
+    // The caret is at the one end or the other.
+    let is_last = at.bottom - at.caret_bottom <= at.caret_top - at.top
+    let is_whole = at.bottom - at.top + room + FROM_EDGE <= page_h
+    let top = if is_whole { at.top } else if is_last { at.caret_top } else { at.caret_top - room }
+    let bottom = if is_whole || is_last { at.bottom + room } else { at.caret_bottom }
+    // Above it there is room as well.
+    if is_whole && at.top >= room && at.bottom <= page_h - FROM_EDGE { return 0.0 }
+    if bottom > page_h { bottom - page_h } else { std.num.min(top - FROM_EDGE, 0.0) }
+}

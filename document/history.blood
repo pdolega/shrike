@@ -113,7 +113,9 @@ priv fn step_history(mut d: Document, back: bool) -> Outcome {
     d.file.dirty = true
     // Back past a reload: saving would drop the other program's text.
     if d.file.epoch != d.file.disk_epoch { d.file.conflict = true }
-    place(mut d, std.num.min(target.caret, d.text.len()))
+    // It brings back exactly the text that was there, also around an empty code block.
+    let at = std.num.min(target.caret, d.text.len())
+    d.put_back(.Some((at, at)))
     .Changed
 }
 

@@ -1,0 +1,152 @@
+/// Codex, asked once without a conversation.
+namespace shrike.ai
+
+/// What it brings along that is of no use for text, and must not be there.
+priv const CODEX_OFF: [str; 16] = [
+    "multi_agent_v2", "hooks", "plugins", "apps", "remote_plugin", "shell_tool", "unified_exec", "shell_snapshot", "computer_use", "image_generation", "skill_mcp_dependency_install"
+    "view_image", "goals", "sleep_tool", "defer_async_user_messaging", "tool_suggest"
+]
+
+/// None of the user's own setup, and settings that take away the tools that no feature
+/// stands for. `--strict-config` has it stop at any that it does not know.
+priv fn codex_arguments() -> Vec<str> {
+    let out: Vec<str> = [
+        "--no-daemon", "-a", "never", "exec", "--strict-config", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check"
+        "--sandbox", "read-only", "--web-search", "disabled", "--no-read-memories", "--no-subagents", "--color", "never", "--json"
+    ]
+    for name in CODEX_OFF {
+        out.push("--disable")
+        out.push(name.clone())
+    }
+    for setting in [
+        "approval_policy=\"never\"", "include_permissions_instructions=false", "include_environment_context=false", "skills.include_instructions=false"
+        "tools.experimental_request_user_input.enabled=false", "project_doc_max_bytes=0", "model_catalog_json=\"<models>\""
+    ] {
+        out.push("-c")
+        out.push(setting.clone())
+    }
+    // The list has just the one model, which is thus the one used.
+    out.push("-")
+    out
+}
+
+/// What of a model is kept: how to ask it, and nothing about what it could do besides.
+/// A version that needs more than this refuses the list, and then nothing is sent.
+priv const MODEL_KEEPS: [str; 20] = [
+    "slug", "display_name", "description", "default_reasoning_level", "supported_reasoning_levels", "visibility", "supported_in_api", "priority", "additional_speed_tiers", "service_tiers"
+    "default_reasoning_summary", "support_verbosity", "default_verbosity", "truncation_policy", "context_window", "max_context_window", "effective_context_window_percent", "use_responses_lite"
+    "supports_reasoning_effort_updates", "comp_hash"
+]
+
+/// The list of models for the request, from the one that Codex has built in: just
+/// `wanted`, or its first choice, without tools and with our rules in place of its own.
+/// Which tools there are depends on the model there, not on the options alone.
+pub fn text_only_models(o: Output, wanted: str) -> str fails { Problem } {
+    if o.code != 0 { fail Problem.Failed }
+    let .Some(all) = parsed(o.out) else { fail Problem.Unsafe }
+    let .Some(models) = all.get_view("models") else { fail Problem.Unsafe }
+    let best: Option<u64> = .None
+    let first: i64 = std.i64.MAX
+    for i in 0..models.len() {
+        let .Some(m) = models.at_view(i) else { continue }
+        if wanted != "default" {
+            if text_at(m, "slug") == wanted { best = .Some(i) }
+            continue
+        }
+        let place = if m.get_view("priority") is .Some(n) { n.as_i64() ?? std.i64.MAX } else { std.i64.MAX }
+        if text_at(m, "visibility") == "list" && place < first {
+            best = .Some(i)
+            first = place
+        }
+    }
+    let .Some(at) = best else { fail if wanted == "default" { Problem.Unsafe } else { Problem.NoModel } }
+    let .Some(m) = models.at_view(at) else { fail Problem.Unsafe }
+    let fields: Vec<str> = []
+    for key in MODEL_KEEPS { if m.get_view(key) is .Some(v) { fields.push("${std.json.encode(key)}:${v.encode()}") } }
+    fields.push("\"base_instructions\":${std.json.encode(CONTRACT)}")
+    fields.push("\"shell_type\":\"disabled\",\"apply_patch_tool_type\":null,\"web_search_tool_type\":\"text\",\"experimental_supported_tools\":[],\"supports_search_tool\":false,\"tool_mode\":null,\"multi_agent_version\":null,\"model_messages\":null,\"input_modalities\":[\"text\"]")
+    "{\"models\":[{${std.text.join(fields, ",")}}]}"
+}
+
+/// Whether `message` is all of "Reconnecting... 2/5", with or without a reason in brackets.
+priv fn is_retry(message: str) -> bool {
+    if !message.starts_with("Reconnecting... ") { return false }
+    let words = message[16..].clone().split(" ")
+    let count = words[0].split("/")
+    if count.len() != 2 { return false }
+    if message.byte(16) == '+' || words[0].contains("/+") { return false }
+    let (at, most) = (number_in(count[0]) ?? 0, number_in(count[1]) ?? 0)
+    let reason = message[16 + words[0].len()..].clone()
+    at > 0 && at <= most && (reason.is_empty() || reason.starts_with(" (") && is_in_brackets(reason[1..].clone()))
+}
+
+/// Whether the bracket that `text` begins with ends at its end, with something between.
+priv fn is_in_brackets(text: str) -> bool {
+    let open: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '(' { open += 1 }
+        if text.byte(i) == ')' {
+            if open == 1 { return i + 1 == text.len() && !is_blank(text[1..i].clone()) }
+            open -= 1
+        }
+    }
+    false
+}
+
+/// How far a request has come. Each is over before the next.
+@derive(Copy, Eq)
+priv enum Stage { Nothing, Thread, Turn, Answered, Over }
+
+/// What the model said, from the events that the program wrote, one a line.
+priv fn read_codex(o: Output) -> str fails { Problem } {
+    let stage = Stage.Nothing
+    let said = ""
+    let trouble = ""
+    let is_lost = false
+    for line in o.out.lines() {
+        if line.trim().is_empty() { continue }
+        let .Some(e) = parsed(line) else { fail Problem.Failed }
+        if stage == .Over { fail Problem.NoAnswer }
+        match text_at(e, "type") {
+            "thread.started" if stage == .Nothing => stage = .Thread
+            "turn.started" if stage == .Thread => stage = .Turn
+            "turn.completed" if stage == .Answered => stage = .Over
+            "turn.failed" => {
+                let why = if e.get_view("error") is .Some(v) { text_at(v, "message") } else { "" }
+                fail problem_in("${trouble}${why}")
+            }
+            // After an error there is no answer to use, and what follows may say more about
+            // why. But it tells this way that it tries again, too.
+            "error" => {
+                let message = text_at(e, "message")
+                if stage != .Turn || !is_retry(message) { is_lost = true }
+                trouble.push("${message}\n")
+            }
+            "item.started" | "item.updated" | "item.completed" => {
+                let .Some(item) = e.get_view("item") else { fail Problem.Unsafe }
+                match text_at(item, "type") {
+                    "reasoning" if stage == .Turn => ()
+                    // Like that a file with the user's own instructions was kept from it.
+                    "error" if text_at(item, "severity") == "warning" && (stage == .Thread || stage == .Turn) => ()
+                    "agent_message" if stage == .Turn => match text_at(item, "phase") {
+                        "commentary" => ()
+                        "final_answer" => if text_at(e, "type") == "item.completed" {
+                            said = text_at(item, "text")
+                            stage = .Answered
+                        }
+                        _ => fail Problem.Unsafe
+                    }
+                    "reasoning" | "agent_message" => fail Problem.NoAnswer
+                    // Anything else is an attempt to do something.
+                    _ => fail Problem.Unsafe
+                }
+            }
+            "thread.started" | "turn.started" | "turn.completed" => fail Problem.NoAnswer
+            _ => fail Problem.Unsafe
+        }
+    }
+    if o.code != 0 { fail problem_in("${trouble}${o.err}") }
+    if is_lost { fail problem_in(trouble) }
+    if stage != .Over { fail Problem.NoAnswer }
+    said
+}

@@ -21,6 +21,7 @@ This is an early version. It is tested, but young, so keep a backup of texts you
 - **Draws Mermaid diagrams:** flowcharts, sequence and state diagrams, and pies. Double-click one to edit its source, press Esc to see it again.
 - **Several files in one window,** with a sidebar. Each keeps its place, selection and undo.
 - **Search** in all open files, find and replace in one.
+- **Rewrites selected text with AI** when you ask for it, through the Claude or Codex CLI you are signed in to. [How it works](#edit-with-ai).
 - **Reading mode:** only the finished page. Links open with a click, tasks can still be ticked. Files you open start in it. Double-click to write there and press Esc to go back, or switch with Cmd+E. A new page starts in editing.
 - **Light and dark, mono and serif,** text size and column width.
 - **Careful with your text:** when another program changes the file, you decide whose version stays. Closing and quitting ask before unsaved text goes.
@@ -84,6 +85,7 @@ The prompt comes back at once. When Shrike is running already, its window takes 
 | Cmd+F, Cmd+G | Find, next match |
 | Cmd+R | Replace: Enter one match, Cmd+Enter all of them |
 | Cmd+B, Cmd+I | Bold, italic |
+| Cmd+J | Rewrite the selected text [with AI](#edit-with-ai): say how, then press Enter |
 | Cmd+E | Reading mode |
 | Double-click, Esc | Write where you clicked, back to reading |
 | Cmd+Shift+L, Cmd+Shift+F | Light or dark, mono or serif |
@@ -101,6 +103,27 @@ Good to know:
 - Click the strip over the code to pick another language. Any name can be typed there, also one without colours.
 - Cmd+[ returns to the spot you left when you went to another file, followed a link, or jumped to a heading or to a match. A file you closed since is opened again. Typing and scrolling are not remembered.
 - Links to Markdown files open beside the file they are in. Other files are shown in Finder, never run.
+
+## Edit with AI
+
+Select some text, press Cmd+J, write what should change ("make it shorter", "translate to German") and press Enter. The answer takes the place of the selection as one step, so Cmd+Z brings your text back.
+
+Shrike has no AI of its own and asks for no key. It runs the command line program of [Claude Code](https://code.claude.com/docs/en/setup) or [Codex](https://developers.openai.com/codex/cli/) with the subscription you are signed in to there:
+
+| | Version | Sign in, in Terminal |
+|---|---|---|
+| Claude | 2.1, from 2.1.358 on | `claude auth login`, with your Claude subscription |
+| Codex | 0.180 | `codex login`, with ChatGPT |
+
+With both installed Claude is used; `ai_provider` in the [settings](#settings) picks one, or turns this off. Only the programs that Anthropic and OpenAI signed are run, not one that npm wraps in a script. After a bigger update of a CLI, Shrike asks for a newer Shrike: options may mean something else there, so somebody has to try that first.
+
+**What is sent.** Your instruction, the selected text and the whole document around it, so that the answer fits in. The bottom of the window says so, and to whom, while the prompt is open. Nothing goes out before you press Enter: no file name, no other file. What Anthropic or OpenAI keep is up to your account with them. Each request counts towards the limits of your plan.
+
+**What it can do.** Return text, and only the selection is replaced. The program is started without tools, web search, plugins or your own instructions for it. On top of that macOS keeps it in a sandbox: it can start no other program, reads none of your files but its own settings and sign-in, and writes only there, to macOS' caches and to a temporary folder that is removed afterwards. It can reach any server over HTTPS, as macOS cannot limit that by name. Shrike stores neither the instruction nor the answer; the CLIs keep records of their own in `~/.claude` and `~/.codex`.
+
+**Limits.** 32 KB selected, 256 KB for the document.
+
+Esc cancels and leaves the text as it was. What was sent by then cannot be taken back, and may count towards your limits. After a minute without an answer Shrike gives up; `ai_timeout` changes that. When something goes wrong the prompt stays open with your instruction and says what to do, and nothing is tried again until you press Enter.
 
 ## Settings
 
@@ -129,6 +152,10 @@ zoom_reset = none          # no shortcut
 | `zoom` | `100` | 70 to 200 percent |
 | `mode` | `read` | how a file you open starts: `read` or `edit`. A blank page always starts in edit. Switching an opened file, with Cmd+E or otherwise, is remembered |
 | `autosave` | `on` | `off` saves only with Cmd+S |
+| `ai_provider` | `auto` | who [edits with AI](#edit-with-ai): `claude`, `codex`, `off`, or `auto`: Claude if it is installed, else Codex |
+| `ai_timeout` | `60` | 5 to 180 seconds to wait for an answer |
+| `ai_claude_model`, `ai_codex_model` | `default` | the name of a model, or `default`: the usual one of the CLI |
+| `ai_claude_bin`, `ai_codex_bin` | `auto` | the full path of the program, when it is not in `~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin` |
 | `next_file`, `previous_file` | `ctrl+tab`, `ctrl+shift+tab` | |
 | `go_back`, `go_forward` | `cmd+[`, `cmd+]` | |
 | `new_file`, `open_file`, `close_file` | `cmd+n`, `cmd+o`, `cmd+w` | |
@@ -138,6 +165,7 @@ zoom_reset = none          # no shortcut
 | `search_files` | `cmd+p` | |
 | `jump_to_heading` | `cmd+shift+o` | |
 | `find`, `replace` | `cmd+f`, `cmd+r` | |
+| `ai_edit` | `cmd+j` | set it to other keys or `none` before you give `cmd+j` to something else |
 | `toggle_reading` | `cmd+e` | |
 | `toggle_theme`, `toggle_font` | `cmd+shift+l`, `cmd+shift+f` | |
 | `zoom_in`, `zoom_out`, `zoom_reset` | `cmd+=`, `cmd+-`, `cmd+0` | |

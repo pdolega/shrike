@@ -1,0 +1,182 @@
+/// Editing text with the command line tools of Claude and Codex, which use the
+/// account the user is signed in to: what they are asked, and what counts as an
+/// answer. Nothing here runs them, see `app/ai_run.blood`.
+namespace shrike.ai
+
+@derive(Copy, Eq, Show)
+pub enum Provider { Claude, Codex }
+
+pub fn Provider.name(p: Provider) -> str { match p { .Claude => "Claude", .Codex => "Codex" } }
+
+/// What the program is called on disk.
+pub fn Provider.program(p: Provider) -> str { match p { .Claude => "claude", .Codex => "codex" } }
+
+/// Where it is looked for, in this order. The user's shell may know other places, but
+/// asking that would run whatever is in its setup.
+pub fn Provider.places(p: Provider, home: str) -> Vec<str> { [std.path.join(dir, p.program()) for dir in [std.path.join(home, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]] }
+
+/// Whether it can run at all, as signed in and with nothing but text to work on, is
+/// found out before the text goes anywhere.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Version
+    SignIn
+    /// The models that Codex has, for a version of that list without their tools.
+    Models
+    Ask
+}
+
+pub fn Provider.checks(p: Provider) -> Vec<Step> { match p { .Claude => [.Version, .SignIn], .Codex => [.Version, .SignIn, .Models] } }
+
+/// Why there is no new text.
+@derive(Copy, Eq, Show)
+pub enum Problem {
+    Missing
+    /// Not signed in, or with a key that costs extra.
+    SignIn
+    /// It is too old, not the real one, or would do more than write text.
+    Unsafe
+    /// Newer than any that was tried.
+    TooNew
+    /// It was updated while it was being looked at.
+    Changed
+    NoModel
+    TimedOut
+    Limit
+    Network
+    NoAnswer
+    Failed
+}
+
+/// What to tell the user, who can only do something about it outside of Shrike.
+pub fn Problem.text(why: Problem, p: Provider, timeout: u64) -> str {
+    match why {
+        .Missing => "${p.name()} CLI not found. Check ai_${p.program()}_bin."
+        .SignIn => "Sign in with ${match p { .Claude => "claude auth login", .Codex => "codex login" }} in Terminal, then retry."
+        .Unsafe => "This ${p.name()} CLI cannot run a text-only edit safely. Update it, then retry."
+        .TooNew => "This Shrike has not been tried with your ${p.name()} CLI version yet. Update Shrike, then retry."
+        .Changed => "The ${p.name()} CLI was updated just now. Press Enter to retry."
+        .NoModel => "${p.name()} does not have this model. Check ai_${p.program()}_model."
+        .TimedOut => "Timed out after ${timeout} s. Press Enter to retry."
+        .Limit => "${p.name()} usage limit reached. Try again later."
+        .Network => "Could not reach ${p.name()}. Check your connection."
+        .NoAnswer => "No usable rewrite. Adjust the instruction and retry."
+        .Failed => "Edit failed. Check your CLI in Terminal."
+    }
+}
+
+/// What a program left behind.
+pub struct Output {
+    /// 0 when it went well.
+    pub code: i32 = 0
+    pub out: str = ""
+    pub err: str = ""
+}
+
+/// The version that was found to have no tools, hooks or instructions of its own left with
+/// our options. Later ones count only with the same first two numbers: with others, options
+/// and defaults may have changed, so somebody has to look at that first and raise this.
+priv fn Provider.tried(p: Provider) -> (u64, u64, u64) { match p { .Claude => (2, 1, 358), .Codex => (0, 180, 0) } }
+
+/// Reads "2.1.358 (Claude Code)" or "codex-cli 0.180.0". `.None` when it will do.
+pub fn Provider.read_version(p: Provider, o: Output) -> Option<Problem> {
+    if o.code != 0 { return .Some(.Failed) }
+    let said = o.out.trim()
+    let version = match p {
+        .Claude => if said.ends_with(" (Claude Code)") { said[0..said.len() - 14].clone() } else { "" }
+        .Codex => if said.starts_with("codex-cli ") { said[10..].clone() } else { "" }
+    }
+    // One with more to it, like "-alpha.1", is no release.
+    let parts = version.split(".")
+    if parts.len() != 3 { return .Some(.Unsafe) }
+    let .Some(major) = number_in(parts[0]) else { return .Some(.Unsafe) }
+    let .Some(minor) = number_in(parts[1]) else { return .Some(.Unsafe) }
+    let .Some(patch) = number_in(parts[2]) else { return .Some(.Unsafe) }
+    let (a, b, c) = p.tried()
+    if major == a && minor == b && patch >= c { return .None }
+    .Some(if major > a || major == a && minor > b { .TooNew } else { .Unsafe })
+}
+
+priv fn number_in(text: str) -> Option<u64> { try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None } }
+
+/// Whether the user is signed in with a subscription. Anything else, like a key that is
+/// billed by use, counts as not signed in. `.None` when it will do.
+pub fn Provider.read_sign_in(p: Provider, o: Output) -> Option<Problem> {
+    let is_in = o.code == 0 && match p {
+        .Claude => {
+            let .Some(v) = parsed(o.out) else { return .Some(.SignIn) }
+            is_true(v, "loggedIn") && text_at(v, "authMethod") == "claude.ai" && text_at(v, "apiProvider") == "firstParty"
+        }
+        // On the one or the other, and nothing else on either.
+        .Codex => "${o.out}${o.err}".trim() == "Logged in using ChatGPT"
+    }
+    if is_in { .None } else { .Some(.SignIn) }
+}
+
+/// What to pass to the program for `step`. `<models>` stands for the file with the list
+/// of models that Codex gets; its place is only known once it is written.
+pub fn Provider.arguments(p: Provider, step: Step, model: str) -> Vec<str> {
+    match step {
+        .Version => ["--version"]
+        .SignIn => match p { .Claude => ["auth", "status", "--json"], .Codex => ["login", "status"] }
+        .Models => ["debug", "models", "--bundled"]
+        .Ask => match p { .Claude => claude_arguments(model), .Codex => codex_arguments() }
+    }
+}
+
+/// The new text for `selection` that the program answered.
+pub fn Provider.read_answer(p: Provider, o: Output, selection: str) -> str fails { Problem } {
+    let said = match p { .Claude => read_claude(o)?, .Codex => read_codex(o)? }
+    let .Some(text) = replacement_in(said, selection) else { fail Problem.NoAnswer }
+    text
+}
+
+/// Whether what it said until its time was over is that it cannot get through.
+pub fn is_offline(out: str) -> bool { out.contains("\"subtype\":\"api_retry\"") || out.contains("Reconnecting...") }
+
+/// `text` as JSON. One that says the same thing twice may mean either: it counts as none.
+priv fn parsed(text: str) -> Option<std.json.Value> {
+    let v = try { std.json.Value.parse(text.trim())? } catch { std.json.Bad { .. } => return .None }
+    if has_twins(v) { .None } else { .Some(move v) }
+}
+
+/// Whether an object in `v` has two members of the same name.
+priv fn has_twins(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                for k in 0..i { if std.buf.get<str>(keys, k) == std.buf.get<str>(keys, i) { return true } }
+                if has_twins(std.buf.get<std.json.Value>(values, i)) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if has_twins(std.buf.get<std.json.Value>(items, i)) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The text of member `key`, "" when it is something else or not there.
+priv fn text_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn is_true(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(found) && found.as_bool() == .Some(true) }
+
+priv fn is_false(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(found) && found.as_bool() == .Some(false) }
+
+/// Whether member `key` is a list with nothing in it.
+priv fn is_empty_list(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(found) && found.is_array() && found.len() == 0 }
+
+/// What a message of the service is about. Only for choosing what to say: it is not
+/// shown, as it may have more in it than the user should see here.
+priv fn problem_in(message: str) -> Problem {
+    let text = std.text.ascii_lower_str(message)
+    for (word, why) in [
+        ("usage limit", Problem.Limit), ("hit your", .Limit), ("limit reached", .Limit), ("quota", .Limit), ("rate limit", .Limit)
+        ("selected model", .NoModel), ("model is not supported", .NoModel), ("model_not_found", .NoModel)
+        ("not logged in", .SignIn), ("/login", .SignIn), ("401", .SignIn), ("unauthorized", .SignIn)
+        ("reach the api", .Network), ("connect", .Network), ("routing discovery", .Network), ("enotfound", .Network), ("network", .Network), ("error sending request", .Network)
+    ] { if text.contains(word) { return why } }
+    .Failed
+}

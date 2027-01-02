@@ -1,0 +1,228 @@
+/// Has Claude or Codex rewrite the selected text. The app only says which request it
+/// waits for: here that is started, followed, and ended as soon as it is another one.
+namespace shrike.app
+
+/// The request under way and what runs for it, see `child.m`.
+struct AiRun {
+    /// The one of `AiEdit.asked`.
+    id: Option<u64> = .None
+    program: Option<shrike.state.AiProgram> = .None
+    /// When its time is over, by `Mac.run_now`.
+    until: u64 = 0
+    runs: Vec<Started> = []
+    /// All of them are over, and what follows from that waits for this mark, see `put_mark`.
+    after: Option<u32> = .None
+    /// Never used again, so that what an old one leaves is not taken for a new one's.
+    next: u64 = 1
+}
+
+struct Started {
+    number: u64
+    step: shrike.ai.Step
+    done: Option<Finished> = .None
+}
+
+/// `who` is the program that it was, see `child.m`.
+struct Finished { end: u32, who: u64, output: shrike.ai.Output }
+
+/// How a run may end, as in `child.m`.
+priv const EXITED: u32 = 0
+priv const MISSING: u32 = 1
+priv const UNTRUSTED: u32 = 2
+priv const TIMED_OUT: u32 = 3
+priv const TOO_MUCH: u32 = 4
+priv const CHANGED: u32 = 7
+
+/// What is known of the window's queue: the last mark that was put there, whether all that
+/// macOS had in this turn has come, and whether something that came out of it has to wait.
+@derive(Copy)
+struct Waiting { mark: u32, is_all: bool, is_held: bool }
+
+/// How much a program may write, in bytes: an answer, or the models that it knows.
+priv const MOST_OUTPUT: u64 = 1024 * 1024
+priv const MOST_MODELS: u64 = 8 * 1024 * 1024
+
+/// Looks for the program that the settings ask for. One that is named there is taken as
+/// it is: when it is not there, the user should hear that, and not get another one.
+fn find_ai(app: shrike.state.App) -> Option<shrike.state.AiProgram> needs { std.sys.Fs } {
+    let wanted: Vec<shrike.ai.Provider> = match app.config.ai.provider {
+        .Off => []
+        .Auto => [.Claude, .Codex]
+        .Claude => [.Claude]
+        .Codex => [.Codex]
+    }
+    for provider in wanted {
+        let given = match provider { .Claude => app.config.ai.claude_bin.clone(), .Codex => app.config.ai.codex_bin.clone() }
+        let places = provider.places(app.home)
+        if given != "auto" { places = [given] }
+        for path in places { if std.sys.Fs.exists(path) ?? false { return .Some(shrike.state.AiProgram { provider, path: path.clone() }) } }
+        if wanted.len() == 1 { return .Some(shrike.state.AiProgram { provider, path: places[0].clone(), is_there: false }) }
+    }
+    .None
+}
+
+/// `found`, or where the same program is by now if there was none to be found: the user may
+/// have installed it since. One that was there does not become another one.
+fn located(app: shrike.state.App, found: shrike.state.AiProgram) -> shrike.state.AiProgram needs { std.sys.Fs } {
+    if found.is_there { return found.clone() }
+    let given = match found.provider { .Claude => app.config.ai.claude_bin.clone(), .Codex => app.config.ai.codex_bin.clone() }
+    let places = found.provider.places(app.home)
+    if given != "auto" { places = [given] }
+    for path in places { if std.sys.Fs.exists(path) ?? false { return shrike.state.AiProgram { provider: found.provider, path: path.clone() } } }
+    found.clone()
+}
+
+/// Looks at the file again and closes the prompt when that is not what it was. Another
+/// program may have changed it since, or removed it: saving the new text would bring that
+/// back.
+priv fn look_again(mut app: shrike.state.App) needs { std.sys.Fs } {
+    let _ = check_files(mut app)
+    app.check_ai_edit()
+    if app.ai_edit is .Some(_) && is_file_gone(app) { app.close_ai_edit(shrike.state.TEXT_CHANGED) }
+}
+
+/// Whether the text belongs to a file that cannot be read any more.
+fn is_file_gone(app: shrike.state.App) -> bool needs { std.sys.Fs } { app.file().doc.file.path is .Some(_) && !app.file().doc.is_on_disk() }
+
+/// Brings what runs in line with what the app waits for, and gives it what came out.
+/// True when there is something new to show. Nothing goes on before all `input` that
+/// waits has come.
+fn tend_ai(mut app: shrike.state.App, mut run: AiRun, input: Waiting) -> bool needs { Mac, std.sys.Fs } {
+    // Whatever touched the text or the settings since, a request for what was there is over.
+    let was_open = app.ai_edit is .Some(_)
+    app.check_ai_edit()
+    let is_closed = was_open && app.ai_edit is .None
+    let asked: Option<u64> = if app.ai_edit is .Some(p) { p.asked } else { .None }
+    if asked != run.id {
+        run.end()
+        run.id = asked
+        app.ai_wait_mark = 0
+        if asked is .None { return is_closed }
+        look_again(mut app)
+        let .Some(p) = app.ai_edit else { return true }
+        let .Some(found) = p.found else { return false }
+        run.until = (if p.sent > 0 { p.sent } else { Mac.run_now() }) + app.config.ai.timeout * 1_000_000_000
+        let program = located(app, found)
+        // From now on it is this one.
+        if program != found { app.found_ai(.Some(program.clone())) }
+        run.program = .Some(program.clone())
+        // They do not wait for each other, only the text waits for all of them.
+        for step in program.provider.checks() { run.start(program, step, app.config.ai, 0, "", "") }
+        return false
+    }
+    let .Some(id) = run.id else { return is_closed }
+    if !run.are_done() { return false }
+    let .Some(program) = run.program else { return false }
+    // An answer was in time, however late it is seen. The text is not sent any more.
+    if Mac.run_now() >= run.until && run.are_checks() {
+        app.break_ai_edit(shrike.ai.Problem.TimedOut.text(program.provider, app.config.ai.timeout))
+        return true
+    }
+    // The user may have ended it, which waits in the window's queue.
+    if run.after is .Some(after) {
+        if input.is_held || app.ai_caught < after || app.ai_caught < input.mark { return false }
+    }
+    // So may another program. That may take a while to read, and the page to draw.
+    if run.after is .None || input.is_all { look_again(mut app) }
+    if app.ai_edit is .None { return true }
+    if run.after is .None || !input.is_all || Mac.has_press() {
+        run.after = .Some(app.wait_for_input())
+        return false
+    }
+    run.after = .None
+    let runs = std.mem.take(mut run.runs)
+    if take_step(mut app, mut run, program.clone(), id, runs) is .Some(why) { app.break_ai_edit(why.text(program.provider, app.config.ai.timeout)) }
+    !(app.ai_edit is .Some(p) && p.asked == .Some(id))
+}
+
+/// What follows from `runs`, which are over: the request itself, or its answer. Answers
+/// why there will be none.
+priv fn take_step(mut app: shrike.state.App, mut run: AiRun, program: shrike.state.AiProgram, id: u64, runs: Vec<Started>) -> Option<shrike.ai.Problem> needs { Mac } {
+    let p = program.provider
+    let models = ""
+    let answer: Option<shrike.ai.Output> = .None
+    let who: u64 = 0
+    for r in runs {
+        let .Some(done) = r.done else { return .Some(.Failed) }
+        if done.problem(r.step) is .Some(why) { return .Some(why) }
+        // All of it has to be about the one program.
+        if who != 0 && done.who != who { return .Some(.Changed) }
+        who = done.who
+        match r.step {
+            .Version => if p.read_version(done.output) is .Some(why) { return .Some(why) }
+            .SignIn => if p.read_sign_in(done.output) is .Some(why) { return .Some(why) }
+            .Models => match try shrike.ai.text_only_models(done.output, app.config.ai.codex_model) {
+                .Ok(list) => models = move list
+                .Err(why) => return .Some(why)
+            }
+            .Ask => answer = .Some(done.output.clone())
+        }
+    }
+    let .Some(edit) = app.ai_edit else { return .None }
+    let .Some((from, to)) = app.file().doc.selected_part() else { return .Some(.Failed) }
+    let selection = app.file().doc.text[from..to].clone()
+    if answer is .Some(output) {
+        match try p.read_answer(output, selection) {
+            .Ok(text) => app.finish_ai_edit(id, text)
+            .Err(why) => return .Some(why)
+        }
+        return .None
+    }
+    // Looking at the file may have taken a while, too.
+    if Mac.run_now() >= run.until { return .Some(.TimedOut) }
+    let input = shrike.ai.request(edit.draft.trim().clone(), selection, app.file().doc.text)
+    run.start(program, .Ask, app.config.ai, who, models, input)
+    .None
+}
+
+/// Why nothing it wrote is of use, by the way it ended.
+priv fn Finished.problem(f: Finished, step: shrike.ai.Step) -> Option<shrike.ai.Problem> {
+    if f.end == EXITED { return .None }
+    if f.end == MISSING { return .Some(.Missing) }
+    if f.end == UNTRUSTED { return .Some(.Unsafe) }
+    if f.end == CHANGED { return .Some(.Changed) }
+    if f.end == TIMED_OUT { return .Some(if shrike.ai.is_offline(f.output.out) { .Network } else { .TimedOut }) }
+    .Some(if f.end == TOO_MUCH && step == .Ask { .NoAnswer } else { .Failed })
+}
+
+priv fn AiRun.start(mut run: AiRun, program: shrike.state.AiProgram, step: shrike.ai.Step, settings: shrike.config.AiSettings, who: u64, extra: str, input: str) needs { Mac } {
+    let p = program.provider
+    let arguments = std.bytes.Bytes.new()
+    for a in p.arguments(step, match p { .Claude => settings.claude_model.clone(), .Codex => settings.codex_model.clone() }) {
+        arguments.push_str(a)
+        arguments.push_byte(0)
+    }
+    let kind: u32 = match p { .Claude => 1, .Codex => 2 }
+    Mac.run_start(run.next, kind, who, std.bytes.of_str(program.path), arguments.view_of(), std.bytes.of_str(extra), std.bytes.of_str(input), if step == .Models { MOST_MODELS } else { MOST_OUTPUT }, run.until)
+    run.runs.push(Started { number: run.next, step })
+    run.next += 1
+}
+
+/// Takes what is over by now. True when all of it is.
+priv fn AiRun.are_done(mut run: AiRun) -> bool needs { Mac } {
+    for r in mut run.runs {
+        if r.done is .Some(_) { continue }
+        let (end, who, code, out_len, err_len) = (0u32, 0u64, 0i32, 0u64, 0u64)
+        if !Mac.run_done(r.number, mut end, mut who, mut code, mut out_len, mut err_len) { return false }
+        let (raw_out, raw_err) = (std.bytes.Bytes.zeroed(out_len), std.bytes.Bytes.zeroed(err_len))
+        let out: [u8] = raw_out.slice_mut(0, out_len)
+        let err: [u8] = raw_err.slice_mut(0, err_len)
+        Mac.run_take(r.number, mut out, mut err)
+        r.done = .Some(Finished { end, who, output: shrike.ai.Output { code, out: raw_out.to_str() ?? "", err: raw_err.to_str() ?? "" } })
+    }
+    !run.runs.is_empty()
+}
+
+/// Whether the text has not been sent yet.
+priv fn AiRun.are_checks(run: AiRun) -> bool {
+    for r in run.runs { if r.step == .Ask { return false } }
+    true
+}
+
+/// Ends all of it. What it would have said is of no interest.
+priv fn AiRun.end(mut run: AiRun) needs { Mac } {
+    for r in run.runs { if r.done is .None { Mac.run_cancel(r.number) } }
+    run.runs = []
+    run.after = .None
+    run.program = .None
+}

@@ -44,6 +44,7 @@ Each folder is one namespace (`shrike.<folder>`). A module only uses the ones ab
 | `blocks` | The parsed document, through the `md` package. Every run of text knows its place in the source |
 | `paths` | File paths, files on disk, and what link targets mean |
 | `config` | The settings, the commands and their shortcuts, and the config file |
+| `ai` | Rewriting text with the Claude and Codex CLIs: where they are, their arguments, what is sent, and what of their output is an answer |
 | `document` | The document: its text, the editor on one block, typing, moving, undo, find, its file |
 | `layout` | Styled words, wrapping, and mapping points back to source |
 | `pictures` | Which picture files are needed, and reading them |
@@ -53,13 +54,16 @@ Each folder is one namespace (`shrike.<folder>`). A module only uses the ones ab
 
 `blood map --deps` shows the dependencies and must list no cycle between them. Tests sit beside the module they cover and share the helpers in `document/notation_tests.blood` and `app/desk_tests.blood`.
 
-What Blood's `ui` package does not offer on macOS is in `app/mac.m`: the added menu items, one window for all files, dropped files, and what the user has set in System Settings. `app/main.blood` declares its functions, all named `shrike_*`.
+What Blood's `ui` package does not offer on macOS is in `app/mac.m`: the added menu items, one window for all files, dropped files, and what the user has set in System Settings. `app/main.blood` declares its functions, all named `shrike_*`. `app/child.m` runs the AI programs: it checks who signed them, shuts them in a sandbox, and ends them when time is up or the user cancels.
+
+The tests never call a real AI program. `app/fixtures` has scripts that stand in for them, so no sign-in is needed.
 
 ## Where new things go
 
 - **A command**: a line in `Command`, one in the table under it for its names and its shortcut (`config/shortcuts.blood`), its place on the page of shortcuts if it has one (`shortcut_groups` in `view/shortcuts.blood`), and what it does in `app/commands.blood`.
 - **A setting**: a field in `Config`, a line in `SETTINGS`, and one each in `set` and `value` (`config/config.blood`). When the window changes the field, it is written to the file by itself.
 - **Something that needs the disk or a dialog**: a case of `Work` (`state/app.blood`), done in `app/work.blood`.
+- **Support for a newer Claude or Codex CLI**: its arguments and output are in `ai/claude.blood` and `ai/codex.blood`, the version that was tried in `Provider.tried` (`ai/provider.blood`). Before you raise that, check with made-up text that the CLI still reports no tools and does not know what your own `CLAUDE.md` or `AGENTS.md` says. An event or field that is not known makes the answer unusable on purpose.
 - **Something only macOS can do**: a `shrike_*` function in `app/mac.m`, and its line in `app/main.blood`.
 - **A language for code**: Blood's `syntax` package does the reading, `layout/tones.blood` gives each piece of code its tone, and `tone_ink` (`view/theme.blood`) its colour. Colours come after the layout, so they never move anything.
   The list to pick from, with other names for each language, is in `state/languages.blood`; the strip over the code is drawn in `view/strip.blood`.

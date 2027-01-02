@@ -39,8 +39,12 @@ pub fn caret_id(around: ui.Id) -> ui.Id { around.child("ed").child("caret").chil
 /// as its box is open.
 pub fn list_field(app: shrike.state.App) -> Option<ui.Id> {
     if app.headings is .Some(_) { return .Some(headings_field()) }
-    if app.palette is .Some(_) { .Some(palette_field()) } else { .None }
+    if app.palette is .Some(_) { return .Some(palette_field()) }
+    if app.ai_edit is .Some(p) && p.asked is .None && !p.on_arrow { .Some(prompt_field()) } else { .None }
 }
+
+/// Whether a field of `ui` has the keyboard, not the page.
+pub fn in_field(app: shrike.state.App) -> bool { app.switcher is .Some(_) || list_field(app) is .Some(_) || app.file().in_find && app.file().find is .Some(_) }
 
 /// What should have the keyboard; none without a caret.
 pub fn focus_target(app: shrike.state.App) -> ui.Id {
@@ -49,6 +53,7 @@ pub fn focus_target(app: shrike.state.App) -> ui.Id {
     if list_field(app) is .Some(field) { return field }
     if app.about { return about_id() }
     if app.shortcuts { return shortcuts_id() }
+    if app.ai_edit is .Some(p) { return if p.on_arrow { prompt_arrow() } else { prompt_box() } }
     if f.in_find && f.find is .Some(find) { return find_field(find) }
     if app.is_reading() { return column_id() }
     if f.doc.home() is .Some(block) { block_id(block) } else { ui.Id.none() }
@@ -135,6 +140,8 @@ pub fn draw_noting_with(app: shrike.state.App, mut diagrams: Vec<shrike.state.Ca
                     let to_end = if reading { Msg.Read(.ToEnd) } else { Msg.Edit(.ExtendEnd) }
                     v.on_input(|move ev| if ev.kind is .Down { button: .Left, .. } { .Send(if ev.mods.shift && has_caret { to_end } else { below }) } else { .Pass })
                 }
+                // The scrollbar still works beside it.
+                if app.ai_edit is .Some(p) { draw_prompt(app, p, page_w, mut v) }
                 draw_scrollbar(app, mut v)
                 if app.switcher is .Some(found) { draw_switcher(app, found, page_w, mut v) } else if app.headings is .Some(h) { draw_headings(app, h, page_w, mut v) } else if app.palette is .Some(p) { draw_palette(app, p, page_w, mut v) } else if app.about { draw_about(app, page_w, mut v) } else if app.file().find is .Some(f) { draw_find(app, f, page_w, mut v) }
                 // What it covers stays there for the first key after it.
@@ -146,8 +153,21 @@ pub fn draw_noting_with(app: shrike.state.App, mut diagrams: Vec<shrike.state.Ca
         if app.leaving is .Some(leaving) { draw_leaving(app, leaving, mut v) }
         draw_footer(app, mut v)
     }
+    draw_prompt_guard(app, mut v)
     drawn
 }
+
+/// Of how many marks the page hears: that many of the oldest that may be under way, which come
+/// first, and the newest, in case that none of those was ever put.
+priv const OLDEST_MARKS: u32 = 64
+priv const NEWEST_MARKS: u32 = 16
+
+/// The number of what `mac.m` puts in place of a press on the page beside the prompt.
+pub const PRESSED: u32 = 0x50000000
+
+/// The numbers that `mac.m` gives to what it puts behind all input, in turn.
+priv const DRAINED: u32 = 0x40000000
+priv const DRAINED_IDS: u32 = 16
 
 /// Shortcuts that work wherever the keyboard is.
 priv fn bind_keys(app: shrike.state.App, mut v: ui.View<Msg>) {
@@ -155,8 +175,16 @@ priv fn bind_keys(app: shrike.state.App, mut v: ui.View<Msg>) {
     // The rest cannot be changed.
     let cmd = ui.Mods { cmd: true }
     let cmd_shift = ui.Mods { cmd: true, shift: true }
+    // No key has that: the loop puts it behind the input that waits, see `put_mark`.
+    if app.awaits_mark() {
+        // Each since the last one that came may still be under way: the prompt may move in every
+        // turn while much input waits.
+        for mark in app.ai_caught + 1..app.ai_mark + 1 { if mark <= app.ai_caught + OLDEST_MARKS || mark + NEWEST_MARKS > app.ai_mark { for is_composing in [false, true] { v.key(.Hotkey { id: mark * 2 + if is_composing { 1 } else { 0 } }, ui.Mods {}, Msg.CaughtUp { mark, is_composing }) } } }
+    }
+    if app.ai_edit is .Some(_) { v.key(.Hotkey { id: PRESSED }, ui.Mods {}, Msg.Ai(.Away)) }
+    if app.ai_wait_mark > 0 || app.sidebar_mark > 0 { for number in 0..DRAINED_IDS { v.key(.Hotkey { id: DRAINED + number }, ui.Mods {}, Msg.Drained { number }) } }
     // Nothing moves behind a list of headings or commands, nor behind the page of shortcuts.
-    if list_field(app) is .None && !app.shortcuts {
+    if list_field(app) is .None && !app.shortcuts && app.ai_edit is .None {
         v.key(.Up, ui.Mods { opt: true }, Msg.Edit(.PrevBlock))
         v.key(.Down, ui.Mods { opt: true }, Msg.Edit(.NextBlock))
     }
@@ -164,8 +192,7 @@ priv fn bind_keys(app: shrike.state.App, mut v: ui.View<Msg>) {
         v.key(.PageUp, ui.Mods {}, Msg.Travel(shrike.state.Travel { by: .Page, down: false }))
         v.key(.PageDown, ui.Mods {}, Msg.Travel(shrike.state.Travel { by: .Page, down: true }))
     }
-    let in_field = app.switcher is .Some(_) || list_field(app) is .Some(_) || app.about || app.file().in_find && app.file().find is .Some(_)
-    if app.shortcuts || app.is_reading() && !in_field {
+    if app.shortcuts || app.is_reading() && !in_field(app) && !app.about {
         // Without a caret these are free, as in a browser. Here they would win
         // over a field with the keyboard. The page of shortcuts scrolls instead of
         // the text behind it.
@@ -178,7 +205,7 @@ priv fn bind_keys(app: shrike.state.App, mut v: ui.View<Msg>) {
     }
     // A page that is not on disk is for writing: there Escape only leaves the block.
     let leave = if app.is_reading() { Msg.Read(.Nothing) } else if app.file().doc.file.path is .Some(_) { Msg.Do(.ToggleReading) } else { Msg.Edit(.Blur) }
-    v.key(.Escape, ui.Mods {}, if app.leaving is .Some(_) { Msg.StayOpen } else if app.headings is .Some(_) { Msg.Do(.JumpToHeading) } else if app.palette is .Some(_) { Msg.Do(.CommandPalette) } else if app.about { Msg.Do(.About) } else if app.shortcuts { Msg.Do(.KeyboardShortcuts) } else if app.file().language_field() is .Some(_) { Msg.Language(.Close) } else if app.file().find is .Some(_) { Msg.Find(.Close) } else { leave })
+    v.key(.Escape, ui.Mods {}, if app.leaving is .Some(_) { Msg.StayOpen } else if app.ai_edit is .Some(_) { Msg.Ai(.Cancel) } else if app.headings is .Some(_) { Msg.Do(.JumpToHeading) } else if app.palette is .Some(_) { Msg.Do(.CommandPalette) } else if app.about { Msg.Do(.About) } else if app.shortcuts { Msg.Do(.KeyboardShortcuts) } else if app.file().language_field() is .Some(_) { Msg.Language(.Close) } else if app.file().find is .Some(_) { Msg.Find(.Close) } else { leave })
     if app.file().find is .Some(_) {
         v.key(.Char { ch: 'g' }, cmd, Msg.Find(.Step { forward: true }))
         v.key(.Char { ch: 'g' }, cmd_shift, Msg.Find(.Step { forward: false }))
@@ -343,10 +370,10 @@ priv fn draw_edited(app: shrike.state.App, e: shrike.document.Editor, width: f32
     drawn.append_move(std.mem.take(mut layout.parts))
     h += layout.height
     if e.is_gap() {
-        v.col("gap", area) { mut v => paint_editor(e, layout, part, language, .None, look, width, mut v) }
+        v.col("gap", area) { mut v => paint_editor(e, layout, part, language, .None, app.ai_edit is .None, look, width, mut v) }
     } else {
         v.col_ix(e.home, area) { mut v =>
-            paint_editor(e, layout, part, language, field, look, width, mut v)
+            paint_editor(e, layout, part, language, field, field is .None && app.ai_edit is .None, look, width, mut v)
             for (i, size, id) in pictures {
                 v.image("pic${i}", size, id)
                 h += size.h

@@ -49,6 +49,8 @@ pub struct App {
     /// Where the caret was in the field over the headings or the commands, and in that
     /// of the find box, which gets it back when those are closed.
     pub box_caret: FieldCaret = FieldCaret {}
+    /// The prompt's field just got a letter: `ui` moves the caret only after the next draw.
+    pub is_caret_due: bool = false
     pub find_caret: FieldCaret = FieldCaret {}
     pub back_to_find: Return = .No
     /// The panel that tells which build this is, and what it tells.
@@ -57,6 +59,58 @@ pub struct App {
     /// The picture in it, an empty one when it cannot be read; `.None` until
     /// the panel first opens.
     pub painting: Option<ui.ImageId> = .None
+    /// The prompt that has the selected text rewritten, where that text is on the page,
+    /// and the number that its next request gets.
+    pub ai_edit: Option<AiEdit> = .None
+    pub ai_area: Option<PickedArea> = .None
+    /// The same when a turn last ended that was to bring the prompt into sight.
+    pub ai_seen: Option<PickedArea> = .None
+    next_ask: u64 = 1
+    /// What the footer says about it, as long as `status` is still the same.
+    pub ai_note: str = ""
+    /// How many there were, to tell one from the next.
+    pub ai_notes: u64 = 0
+    /// For how many more turns what is typed waits for the prompt, which was just opened.
+    pub ai_opening: u32 = 0
+    /// What comes now may have been typed before anybody could see the prompt, or that it was
+    /// refused or closed: it sends nothing, and without a prompt it goes nowhere. Until the
+    /// mark with this number comes, which the loop puts behind all of that.
+    pub ai_early: bool = false
+    pub ai_mark: u32 = 0
+    /// The last one that came or that nobody waits for any more, and the ones that `ai_early`,
+    /// `ai_press` and the request under way wait for, which is 0 when that does not. A later one
+    /// does as well.
+    pub ai_caught: u32 = 0
+    pub ai_early_mark: u32 = 0
+    pub ai_press_mark: u32 = 0
+    pub ai_wait_mark: u32 = 0
+    /// The last number that came from `Mac.watch_input` since the request began to wait.
+    pub ai_drained: Option<u32> = .None
+    /// The pointer is down on the arrow.
+    pub ai_hold: bool = false
+    /// It was let go there: that sends once the mark comes. What was typed or composed with it
+    /// comes before, and takes it back.
+    pub ai_press: bool = false
+    /// Whether the sidebar is to come or go, and the mark to come before that, or 0. See
+    /// `toggle_sidebar_later`.
+    pub is_sidebar_due: bool = false
+    pub sidebar_mark: u32 = 0
+    /// A prompt is open, or was when something began that is still under way, like a press. See
+    /// `leave_prompt` in the loop.
+    pub ai_near: bool = false
+    /// How tall the prompt was when it was last drawn.
+    pub ai_tall: f32 = 0.0
+    /// Where in the window the prompt was shown, the last one now or when it closed. Those
+    /// before that are kept as long as a press may come that was for them.
+    pub ai_shown: Vec<ShownPrompt> = []
+    /// Those that are over since this turn began. What was pressed in the same one may still
+    /// arrive there.
+    pub ai_gone: Vec<ShownPrompt> = []
+    /// When the user last asked for a rewrite, by the clock of `child.m`.
+    pub ai_clock: u64 = 0
+    /// An input method is not done with what is in the prompt's field, or was not when
+    /// something else took the keyboard from that.
+    pub is_composing: bool = false
     /// Where Back and Forward go.
     pub trail: Trail = Trail {}
     /// The page that lists the keyboard shortcuts lies over the text.
@@ -84,6 +138,8 @@ pub enum Work {
     Save
     SaveAs
     Open(u64)
+    /// Looks for the program that edits with AI.
+    FindAi
     /// The conflict bar's two answers.
     KeepMine
     LoadTheirs
@@ -116,9 +172,12 @@ pub fn App.close_boxes(mut app: App) {
     app.palettes_behind.clear()
     app.about = false
     app.shortcuts = false
+    // The user closes it before they do anything else. So this is something that came up by
+    // itself, like a file from another program.
+    app.close_ai_edit()
 }
 
-pub fn App.has_box(app: App) -> bool { app.switcher is .Some(_) || app.headings is .Some(_) || app.palette is .Some(_) || app.about || app.shortcuts }
+pub fn App.has_box(app: App) -> bool { app.switcher is .Some(_) || app.headings is .Some(_) || app.palette is .Some(_) || app.about || app.shortcuts || app.ai_edit is .Some(_) }
 
 /// Whether the noted caret is one of the find box as it is now.
 pub fn App.is_find_caret_valid(app: App) -> bool {
@@ -173,6 +232,7 @@ pub fn App.is_reading(app: App) -> bool { app.file().reading }
 /// Reading mode on or off for the file being shown.
 pub fn App.set_reading(mut app: App, reading: bool) {
     if app.is_reading() == reading { return }
+    app.ai_edit = .None
     app.hover = ""
     app.status = ""
     app.files[app.active].set_reading(reading)
@@ -228,6 +288,12 @@ pub struct Scroll {
     pub if_hidden: bool = false
     /// Turns that has waited for the caret's block to be on screen.
     pub waited: u64 = 0
+    /// Bring what is to be rewritten into view, with room for the prompt beside it.
+    /// For so many turns that has waited until the text beside it is where it will stay. Each
+    /// new layout starts that again.
+    pub to_prompt: Option<u64> = .None
+    /// The wheel was turned over what lies on the page.
+    pub wheel: f32 = 0.0
     /// The text may have become shorter than the scroll position.
     pub check_end: bool = false
     /// Move the page itself, whatever the caret does.
@@ -249,9 +315,10 @@ pub struct Travel { pub by: Stretch, pub down: bool }
 pub enum Stretch { Line, Page, All }
 
 /// Whether anything waits for the page to be laid out.
-pub fn App.is_scroll_pending(app: App) -> bool {
-    let s = app.file().scroll
-    app.reveal || s.to_caret || s.check_end || s.focus_turns > 0 || s.travel is .Some(_) || s.drag is .Some(_)
+pub fn App.is_scroll_pending(app: App) -> bool { app.reveal || app.file().scroll.is_pending() }
+
+pub fn Scroll.is_pending(s: Scroll) -> bool {
+    s.to_caret || s.to_prompt is .Some(_) || s.wheel != 0.0 || s.check_end || s.focus_turns > 0 || s.travel is .Some(_) || s.drag is .Some(_)
 }
 
 /// The page should move only if the caret is out of sight.

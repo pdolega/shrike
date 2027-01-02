@@ -7,6 +7,15 @@ pub fn Document.selection(d: Document) -> Option<(u64, u64)> {
     .Some((e.start + e.sel.anchor, e.start + e.sel.caret))
 }
 
+/// Where the selected text is, from the upper end; `.None` when nothing is selected.
+pub fn Document.selected_part(d: Document) -> Option<(u64, u64)> {
+    let (anchor, caret) = d.selection()?
+    let (from, to) = (std.num.min(anchor, caret), std.num.max(anchor, caret))
+    // The fresh line at the end is not in the text yet.
+    if from == to || to > d.text.len() { return .None }
+    .Some((from, to))
+}
+
 /// Selects from `anchor` to `caret`, in one editor over every block between.
 pub fn Document.select(mut d: Document, anchor: u64, caret: u64) {
     if d.blocks.is_empty() { return }
@@ -185,7 +194,7 @@ pub fn Document.is_between(d: Document, at: u64) -> bool {
 pub fn Document.past_blank(d: Document, at: u64) -> u64 { if d.is_between(at) { d.blocks[block_at(d, at) + 1].start } else { at } }
 
 /// Puts the caret at document offset `at` for looking only. Unlike `enter` it
-/// never touches the text; before any typing comes `make_typable`.
+/// never touches the text: an empty code block gets its line with what is typed.
 pub fn Document.point_at(mut d: Document, at: u64) {
     if d.blocks.is_empty() { return }
     let ix = block_at(d, at)

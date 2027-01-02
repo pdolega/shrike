@@ -140,7 +140,9 @@ pub fn Document.replace(mut d: Document, ranges: Vec<(u64, u64)>, with: str) {
     as_step(mut d, .None) { mut d =>
         d.file.dirty = true
         change(mut d, std.mem.take(mut patches))
-        place(mut d, ranges[0].0 + with.len())
+        // An empty code block there gets its line only once something is typed.
+        let at = ranges[0].0 + with.len()
+        d.put_back(.Some((at, at)))
     }
 }
 

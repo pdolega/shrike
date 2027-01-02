@@ -17,7 +17,7 @@ priv fn run_command(mut app: shrike.state.App, command: shrike.config.Command, m
         // After what is queued already, like pasting. A closed file has to be read, too.
         .GoBack => app.queue(.Go { back: true })
         .GoForward => app.queue(.Go { back: false })
-        .ToggleSidebar => app.toggle_sidebar()
+        .ToggleSidebar => if app.ai_edit is .Some(_) || app.sidebar_mark > 0 { app.toggle_sidebar_later() } else { app.toggle_sidebar() }
         .SearchFiles => if app.switcher is .Some(_) { app.close_list() } else { app.open_switcher() }
         .JumpToHeading => if app.headings is .Some(_) { app.close_list() } else { app.open_headings() }
         .CommandPalette => if app.palette is .Some(_) { app.close_list() } else { app.open_palette() }
@@ -28,6 +28,7 @@ priv fn run_command(mut app: shrike.state.App, command: shrike.config.Command, m
             app.back_to_find = .No
             open_find(mut app.files[app.active], command is .Replace, mut cmds)
         }
+        .AiEdit => if app.is_reading() { app.say_ai(reading_hint(app)) } else { app.open_ai_edit() }
         .ToggleReading => {
             app.set_reading(!app.is_reading())
             // The next file opens the same way; a page not on disk says nothing
@@ -50,6 +51,6 @@ priv fn run_command(mut app: shrike.state.App, command: shrike.config.Command, m
     // A box that has just opened gets the keyboard. For one that has it, asking would
     // lose the caret.
     let target = shrike.view.focus_target(app)
-    if app.has_box() && target != was { cmds.focus(target) }
+    if app.has_box() && app.ai_edit is .None && target != was { cmds.focus(target) }
     if app.is_reading() { app.files[app.active].scroll.wait_for_focus() }
 }

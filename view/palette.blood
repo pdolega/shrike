@@ -49,7 +49,10 @@ priv fn draw_choice(app: shrike.state.App, p: shrike.state.List<shrike.state.Tar
         if !found.is_empty() { v.text("found", found, v.style(ui.Style { color: .Some(strong(light)), font: bold })) }
         v.text("after", after, plain)
         v.space()
+        // Whom the text would go to.
+        let who = if p.hits[i] == .Run(.AiEdit) { app.config.ai.provider.title() } else { "" }
         let left = room - std.num.min(room, before.str_width() + found.str_width() + after.str_width() + 2)
+        if !who.is_empty() && left >= who.len() { v.text("who", who, v.style(ui.Style { color: .Some(muted(light)), font: small, pad: ui.Insets.xy(KEYS_GAP, 0.0) })) }
         if !keys.is_empty() { v.text("keys", keys, v.style(ui.Style { color: .Some(muted(light)), font: small })) }
         if p.hits[i] is .File(id) && app.find_file(id) is .Some(ix) && left >= MIN_CELLS {
             let place = if app.files[ix].doc.file.path is .Some(path) { shrike.paths.short_folder(path, app.home) } else { "not saved to a file" }

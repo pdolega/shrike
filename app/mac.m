@@ -1,3 +1,4 @@
+#import <objc/runtime.h>
 #import <AppKit/AppKit.h>
 #import <CoreServices/CoreServices.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -95,8 +96,10 @@ static uint32_t asked;
 // takes them. There is something, though maybe nothing in it, once one has called.
 static NSMutableData *handed;
 
-// The loop sleeps until something happens in the window.
-static void wake_loop(void) {
+// The loop sleeps until something happens in the window. Also for `child.m`.
+void shrike_wake_loop(void);
+static void wake_loop(void) { shrike_wake_loop(); }
+void shrike_wake_loop(void) {
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
         timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
 }
@@ -259,6 +262,21 @@ bool shrike_try_keyboard(void) {
         give_keyboard(nil);
         give_keyboard((id)win);
         return win.told == 1;
+    }
+}
+
+// For the tests: has an input method go on with `text` in window `host`, or be done with it
+// when that `is_last`, through the same
+// view that gets that from macOS. The window's own one cannot be reached from here.
+bool shrike_try_compose(uint64_t host, const uint8_t *text, size_t len, bool is_last) {
+    @autoreleasepool {
+        NSString *marked = ns_str(text, len);
+        NSView<NSTextInputClient> *view = [[NSClassFromString(@"UiMetalView") alloc] initWithFrame:NSZeroRect];
+        if (!marked || !view) return false;
+        [view setValue:@(host) forKey:@"shellHandle"];
+        if (is_last) [view insertText:marked replacementRange:NSMakeRange(NSNotFound, 0)];
+        else [view setMarkedText:marked selectedRange:NSMakeRange(marked.length, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+        return true;
     }
 }
 
@@ -498,6 +516,530 @@ static void place_window(NSWindow *win, NSString *name) {
     }
 }
 
+// Whether an input method is at work in window `host`. Any view of that knows, and its own one
+// may not have the keyboard.
+static bool is_composing(uint64_t host) {
+    static NSView<NSTextInputClient> *view = nil;
+    if (!view) view = [[NSClassFromString(@"UiMetalView") alloc] initWithFrame:NSZeroRect];
+    [view setValue:@(host) forKey:@"shellHandle"];
+    return [view hasMarkedText];
+}
+
+// Puts `mark` into the window's own queue now. `ui` keeps only the newest of what an input
+// method shows, which may come behind the mark, so that has to tell.
+static void put_mark(uint64_t host, uint32_t kind, uint32_t mark) {
+    blood_ui_post_event(host, kind, 0, (int32_t)(mark * 2 + (is_composing(host) ? 1 : 0)), 0);
+}
+
+// Puts the mark behind what waits in the queue of macOS, which the window takes that from
+// later: as an event of its own, which goes into the window's queue when its turn comes.
+enum { MARK = 0x4d4b };
+
+static void queue_mark(uint64_t host, uint32_t kind, uint32_t mark) {
+    static id listener = nil;
+    // Such an event has room for 32 bits only.
+    static uint64_t to_host;
+    static uint32_t of_kind;
+    to_host = host;
+    of_kind = kind;
+    if (!listener) listener = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskSystemDefined handler:^NSEvent *(NSEvent *e) {
+        if (e.subtype != MARK) return e;
+        put_mark(to_host, of_kind, (uint32_t)e.data1);
+        return nil;
+    }];
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeSystemDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:MARK data1:(NSInteger)mark data2:0] atStart:NO];
+}
+
+// Whether there is any of these. Has the queue take in what macOS already holds for it, too.
+static const NSEventMask INPUT = NSEventMaskAny & ~(NSEventMaskApplicationDefined | NSEventMaskSystemDefined | NSEventMaskAppKitDefined | NSEventMaskPeriodic);
+static const NSEventMask PRESSES = NSEventMaskKeyDown | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+
+static bool waits(NSEventMask mask) {
+    return [NSApp nextEventMatchingMask:mask untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:NO] != nil;
+}
+
+// For the tests: the next time that input is fetched the app stands still, and so many keys and
+// Escape come.
+static int32_t try_keys = -1;
+static uint32_t try_ms;
+void shrike_try_hand_over(uint32_t keys, uint32_t ms) {
+    try_keys = (int32_t)keys;
+    try_ms = ms;
+}
+static void hand_over(uint64_t host) {
+    usleep(try_ms * 1000);
+    enum { KEY = 7, REPEAT = 16 };
+    for (int32_t i = 0; i < try_keys; i++) blood_ui_post_event(host, KEY, REPEAT, NSRightArrowFunctionKey, 0);
+    blood_ui_post_event(host, KEY, 0, 27, 0);
+    try_keys = -1;
+}
+
+// Puts `mark`, an event of that `kind`, behind all input that came so far for window `host`.
+// There is no window that macOS has input for in the tests.
+void shrike_mark_input(uint64_t host, uint32_t kind, uint32_t mark) {
+    @autoreleasepool {
+        if (app_window && waits(INPUT)) queue_mark(host, kind, mark);
+        else put_mark(host, kind, mark);
+    }
+}
+
+// `ui` asks for one event after the other, puts them into the window's queue, and once there is
+// none hands on up to 64 of that. What has no room there is lost without a word, and so is text
+// that is typed: it keeps 16 of these only. So it is told that there is none after `MOST_TAKEN`,
+// each of which puts in three at most, and the rest waits with macOS, which has room.
+// What came before that was watched may still be in there. That is gone after `SETTLING` times.
+enum { MOST_TAKEN = 15, SETTLING = 5 };
+// At the end something goes behind all that input, each time.
+enum { DRAINED = 0x40000000, DRAINED_IDS = 16 };
+static uint64_t watched;
+static uint32_t watched_kind, taken, settling, drained, last_drained = DRAINED_IDS;
+static NSEventModifierFlags moved_with;
+static bool lost, has_ended;
+
+// Puts this into the window's queue, which refuses it only when it is full.
+static void put_number(uint32_t number) {
+    if (!blood_ui_post_event(watched, watched_kind, 0, (int32_t)(DRAINED + number), 0)) lost = true;
+}
+
+// What the user saw from when on, by the clock of what macOS has: the prompt, the page that it
+// lies on, and the scrollbar of that. Each is empty when it was not there.
+enum { PROMPT, PAGE, SCROLLBAR, PLACES };
+typedef struct { NSTimeInterval from; CGRect at[PLACES]; } Seen;
+static Seen *seen;
+static size_t seen_len, seen_cap;
+
+// `places` has four numbers for each of them.
+void shrike_see_prompt(const float *places, size_t len) {
+    if (len != PLACES * 4) return;
+    Seen now = { .from = NSProcessInfo.processInfo.systemUptime };
+    bool is_new = seen_len == 0;
+    for (int i = 0; i < PLACES; i++) {
+        const float *p = places + i * 4;
+        now.at[i] = CGRectMake(p[0], p[1], p[2], p[3]);
+        if (!is_new && !CGRectEqualToRect(now.at[i], seen[seen_len - 1].at[i])) is_new = true;
+    }
+    if (!is_new) return;
+    if (seen_len == seen_cap) {
+        size_t cap = seen_cap > 0 ? seen_cap * 2 : 16;
+        Seen *more = realloc(seen, cap * sizeof *more);
+        if (!more) return;
+        seen = more;
+        seen_cap = cap;
+    }
+    seen[seen_len++] = now;
+}
+
+// Forgets what was gone by then.
+static void forget_seen(NSTimeInterval by) {
+    size_t gone = 0;
+    while (gone + 1 < seen_len && seen[gone + 1].from <= by) gone++;
+    if (gone > 0) memmove(seen, seen + gone, (seen_len -= gone) * sizeof *seen);
+}
+
+// More may wait with macOS when that was not `all`.
+static void put_drained(bool all) {
+    // When that queue is full, `ui` drops a press, or an older one for a release. Later it may
+    // take two events out again: the size of the window and what an input method composes, of
+    // which it keeps one each. So it was never full when there is room for two more than this.
+    enum { MAY_GO = 2 };
+    // One for each time that this is watched: old ones are gone from the queue before they are
+    // used again.
+    if (!has_ended) drained = (drained + 1) % DRAINED_IDS;
+    put_number(drained);
+    // These are for nobody.
+    for (int i = 0; i < MAY_GO; i++) put_number(DRAINED_IDS);
+    // Who else fetches in between may be the one that was told.
+    last_drained = !all || lost || has_ended ? DRAINED_IDS : drained;
+    has_ended = true;
+    // Whatever was pressed before has come then, give or take what is on its way.
+    if (all) forget_seen(NSProcessInfo.processInfo.systemUptime - 1);
+}
+
+// Nobody sees at once that the prompt is somewhere else: for that long a press may still be for
+// where it was.
+static const NSTimeInterval TO_NOTICE = 0.15;
+
+// Whether the user saw the prompt when they pressed there, and that was on the page beside it.
+static bool is_beside(NSTimeInterval at, CGPoint p) {
+    // What comes later was pressed later.
+    forget_seen(at - TO_NOTICE);
+    bool is_it = false;
+    for (size_t i = 0; i < seen_len && seen[i].from <= at; i++) {
+        const CGRect *was = seen[i].at;
+        if (CGRectContainsPoint(was[PROMPT], p) || CGRectContainsPoint(was[SCROLLBAR], p)) return false;
+        is_it = !CGRectIsEmpty(was[PROMPT]) && CGRectContainsPoint(was[PAGE], p);
+    }
+    return is_it;
+}
+
+// `ui` handles a press only later, and by then there may be something else in that place, like the
+// prompt or a task. So it never gets one beside the prompt, which closes that and does nothing
+// else: there is only a number in its place. True for such a press, also when the prompt is closed
+// by now and the user did not see that yet.
+enum { PRESSED = 0x50000000 };
+static uint64_t window_host;
+static uint32_t presses_taken;
+static bool take_press(NSEvent *e, CGPoint p) {
+    // `ui` knows three buttons, and nobody else gets the others either.
+    if (!window_host || e.buttonNumber > 2) return false;
+    if (!is_beside(e.timestamp, p)) return false;
+    presses_taken++;
+    if (!blood_ui_post_event(window_host, watched_kind, 0, PRESSED, 0) && watched) lost = true;
+    return true;
+}
+
+// `ui` draws the prompt in a view of its own over the page. A press there it takes for itself as
+// soon as it has fetched that, so this is for before. Answers what it gets, which may be nothing.
+static bool is_over_layer(NSEvent *e, CGPoint *p) {
+    NSView *over = [app_window.contentView.superview hitTest:e.locationInWindow];
+    *p = [over convertPoint:e.locationInWindow fromView:nil];
+    return [over isKindOfClass:NSClassFromString(@"UiOverlayMetalView")];
+}
+static NSEvent *without_press(NSEvent *e) {
+    static const NSEventMask DOWNS = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+    CGPoint p;
+    if (!e || !(NSEventMaskFromType(e.type) & DOWNS) || !app_window || e.window != app_window || !is_over_layer(e, &p) || !take_press(e, p)) return e;
+    // As `ui` does with such a press.
+    if (e.type == NSEventTypeLeftMouseDown && !app_window.isKeyWindow) [app_window makeKeyAndOrderFront:nil];
+    return [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+}
+
+// macOS keeps for itself what is for the title bar or an edge of the window. The rest comes here.
+typedef void (*MouseDown)(NSView *, SEL, NSEvent *);
+static void listen_for_presses(void) {
+    static bool is_done;
+    // That is the view that `ui` draws in, which also gets the mouse.
+    Class view = NSClassFromString(@"UiMetalView");
+    if (is_done || !view) return;
+    is_done = true;
+    SEL names[] = { @selector(mouseDown:), @selector(rightMouseDown:), @selector(otherMouseDown:) };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        SEL name = names[i];
+        Method m = class_getInstanceMethod(view, name);
+        MouseDown was = (MouseDown)method_getImplementation(m);
+        IMP now = imp_implementationWithBlock(^(NSView *self, NSEvent *e) {
+            if (e.window != app_window || !take_press(e, [self convertPoint:e.locationInWindow fromView:nil])) was(self, name, e);
+        });
+        // Not for every view there is, in case that this is not its own.
+        if (!class_addMethod(view, name, now, method_getTypeEncoding(m))) method_setImplementation(m, now);
+    }
+}
+
+// The buttons that are down by what was fetched, and when that was last so for sure.
+static NSUInteger buttons_down;
+static NSTimeInterval down_at;
+static const NSEventMask UPS = NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp | NSEventMaskOtherMouseUp;
+static const NSEventMask BUTTONS = UPS | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+static void note_button(NSEvent *e) {
+    if (!e || !(NSEventMaskFromType(e.type) & BUTTONS) || e.buttonNumber > 31) return;
+    NSUInteger bit = (NSUInteger)1 << e.buttonNumber;
+    if (NSEventMaskFromType(e.type) & UPS) buttons_down &= ~bit;
+    else {
+        buttons_down |= bit;
+        down_at = NSProcessInfo.processInfo.systemUptime;
+    }
+}
+bool shrike_is_held(void) {
+    if (!buttons_down) return false;
+    @autoreleasepool {
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        if (NSEvent.pressedMouseButtons != 0 || waits(UPS)) down_at = now;
+        // macOS may have kept the release for itself.
+        if (now - down_at > 1) buttons_down = 0;
+        return buttons_down != 0;
+    }
+}
+
+// What is typed into a field is lost beyond the 16 pieces of text that `ui` keeps until they are
+// handed on. That is counted from when nothing that was fetched is in the window's queue any more:
+// each time `HANDED_ON` of it at most go out, and each puts in `MOST_PUT` at most.
+enum { HANDED_ON = 64, MOST_PUT = 3, ROOM = 255, MOST_TEXTS = 16 };
+static bool has_field, is_first;
+static uint32_t queued, texts;
+static void note_fetch(void) {
+    if (!is_first) return;
+    is_first = false;
+    queued -= MIN(queued, HANDED_ON);
+    if (queued == 0) texts = 0;
+}
+static void note_text(NSEvent *e) {
+    if (!e || !(NSEventMaskFromType(e.type) & INPUT)) return;
+    queued = MIN(queued + MOST_PUT, ROOM);
+    if (!has_field || e.type != NSEventTypeKeyDown || (e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) return;
+    // Keys like the arrows have no text, but a number from there on. The space bar is one of those
+    // that `ui` has a name for, and a key that only begins a letter may end one before.
+    unichar c = e.characters.length > 0 ? [e.characters characterAtIndex:0] : 'x';
+    if (c > ' ' && c != NSDeleteCharacter && (c < NSUpArrowFunctionKey || c > 0xF8FF)) texts++;
+}
+bool shrike_has_lost_text(void) { return texts > MOST_TEXTS; }
+
+typedef NSEvent *(*NextEvent)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL);
+static NextEvent next_event;
+// A press takes the keyboard from the prompt, and where the caret was is known only at the end of
+// a turn. So while that is watched, a press behind a key waits for the next fetch.
+static bool has_keys;
+static bool is_press_next(NSRunLoopMode mode) {
+    NSEvent *e = next_event(NSApp, @selector(nextEventMatchingMask:untilDate:inMode:dequeue:), NSEventMaskAny, NSDate.distantPast, mode, NO);
+    return e && (NSEventMaskFromType(e.type) & BUTTONS & ~UPS);
+}
+static NSEvent *watch_next_event(id app, SEL name, NSEventMask mask, NSDate *until, NSRunLoopMode mode, BOOL dequeue) {
+    // Menus and dialogs have modes of their own, and dragging asks for some events only.
+    if (mask != NSEventMaskAny || !dequeue || ![mode isEqual:NSDefaultRunLoopMode]) {
+        NSEvent *e = next_event(app, name, mask, until, mode, dequeue);
+        if (dequeue) note_button(e);
+        return e;
+    }
+    note_fetch();
+    if (!watched) {
+        NSEvent *e = next_event(app, name, mask, until, mode, dequeue);
+        note_text(e);
+        note_button(e);
+        return without_press(e);
+    }
+    // Of these any number takes one place: each that follows another with the same keys down
+    // takes that of the other.
+    static const NSEventMask MOVES = NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged;
+    bool is_cut = settling > 0 || (taken >= MOST_TAKEN && waits(INPUT)) || (has_keys && is_press_next(mode));
+    NSEvent *e = is_cut ? nil : next_event(app, name, mask, until, mode, dequeue);
+    if (e) {
+        note_button(e);
+        bool is_move = NSEventMaskFromType(e.type) & MOVES;
+        if ((NSEventMaskFromType(e.type) & INPUT) && !(is_move && e.modifierFlags == moved_with)) taken++;
+        if (is_move) moved_with = e.modifierFlags;
+        if (e.type == NSEventTypeKeyDown) has_keys = true;
+        return without_press(e);
+    }
+    if (settling > 0 && !has_ended) settling--;
+    put_drained(!is_cut);
+    // That also wakes the app, which is awake: without this it would never rest.
+    while (next_event(app, name, NSEventMaskApplicationDefined, NSDate.distantPast, mode, YES)) {}
+    return nil;
+}
+static void listen_for_end(void) {
+    if (next_event) return;
+    Method m = class_getInstanceMethod(NSApplication.class, @selector(nextEventMatchingMask:untilDate:inMode:dequeue:));
+    next_event = (NextEvent)method_getImplementation(m);
+    method_setImplementation(m, (IMP)watch_next_event);
+}
+
+void shrike_watch_input(uint64_t host, uint32_t kind, bool is_on, bool in_field) {
+    has_field = in_field;
+    is_first = true;
+    if (is_on && !watched) settling = SETTLING;
+    watched = is_on ? host : 0;
+    window_host = host;
+    watched_kind = kind;
+    taken = 0;
+    has_keys = false;
+    last_drained = DRAINED_IDS;
+    has_ended = false;
+    if (app_window) return listen_for_end();
+    if (!is_on) return;
+    // There is no window that macOS has input for in the tests.
+    if (try_keys >= 0) hand_over(host);
+    put_drained(true);
+}
+
+// For the tests: that many keys wait in the window's queue when `ui` is told so many `times` in
+// one fetch that there are no more. When it `is_resized`, a release comes behind them, and then
+// two events go out of that queue.
+// Answers how many numbers that used up, 256 more when something may be lost, and 512 when the
+// last marker does not count.
+bool shrike_take_lost(void);
+extern uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, void *events, uint64_t most);
+enum { TRY_KEY = 7, TRY_REPEAT = 16, TRY_KEY_UP = 18 };
+static NSEvent *try_next(void) { return [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES]; }
+// As if that was watched for long.
+static void try_watch(uint64_t host, uint32_t kind) {
+    [NSApplication sharedApplication];
+    listen_for_end();
+    shrike_watch_input(0, kind, false, false);
+    watched = host;
+    settling = 0;
+    lost = false;
+}
+uint32_t shrike_try_end(uint64_t host, uint32_t kind, uint32_t keys, bool is_resized, uint32_t times) {
+    @autoreleasepool {
+        try_watch(host, kind);
+        uint32_t before = drained;
+        for (uint32_t i = 0; i < keys; i++) blood_ui_post_event(host, TRY_KEY, TRY_REPEAT, NSRightArrowFunctionKey, 0);
+        if (is_resized) {
+            blood_ui_post_event(host, TRY_KEY_UP, 0, NSRightArrowFunctionKey, 0);
+            uint64_t out[8];
+            blood_ui_poll(host, 0, out, 2);
+        }
+        for (uint32_t i = 0; i < times; i++) while (try_next()) {}
+        watched = 0;
+        uint32_t numbers = (drained + DRAINED_IDS - before) % DRAINED_IDS;
+        return numbers + (shrike_take_lost() ? 256 : 0) + (last_drained == DRAINED_IDS ? 512 : 0);
+    }
+}
+
+// For the tests: a press there that was made so many ms `ago`. Whether the window does not get it.
+bool shrike_try_press(uint64_t host, float x, float y, uint32_t ago) {
+    @autoreleasepool {
+        listen_for_presses();
+        NSView *view = [[NSClassFromString(@"UiMetalView") alloc] initWithFrame:NSZeroRect];
+        [view setValue:@(host) forKey:@"shellHandle"];
+        // There is no window, which counts from below.
+        NSEvent *e = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(x, view.isFlipped ? -y : y) modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime - ago / 1000.0 windowNumber:0 context:nil eventNumber:0 clickCount:1 pressure:1];
+        uint32_t before = presses_taken;
+        [view mouseDown:e];
+        return presses_taken != before && !shrike_take_lost();
+    }
+}
+// For the tests: a button goes down or up.
+void shrike_try_button(bool is_down) {
+    buttons_down = is_down;
+    down_at = NSProcessInfo.processInfo.systemUptime;
+}
+// For the tests: that many arrow keys and then letters, each behind a space, wait with macOS while
+// nothing is watched, and all come in one fetch. For how many fetches from then on some of that
+// may be lost.
+uint32_t shrike_try_text(uint64_t host, uint32_t kind, uint32_t arrows, uint32_t letters, bool in_field) {
+    @autoreleasepool {
+        try_watch(host, kind);
+        // The first time there is nothing, whatever waits.
+        while (try_next()) {}
+        watched = 0;
+        queued = texts = 0;
+        for (uint32_t i = 0; i < arrows + letters * 2; i++) {
+            unichar c = i < arrows ? NSRightArrowFunctionKey : (i - arrows) % 2 ? 'x' : ' ';
+            NSString *text = [NSString stringWithCharacters:&c length:1];
+            [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:text charactersIgnoringModifiers:text isARepeat:NO keyCode:i < arrows ? 124 : c == ' ' ? 49 : 7] atStart:NO];
+        }
+        uint32_t fetches = 0;
+        for (; fetches < 99; fetches++) {
+            shrike_watch_input(host, kind, false, in_field);
+            while (try_next()) {}
+            if (!shrike_has_lost_text()) break;
+        }
+        return fetches;
+    }
+}
+// For the tests: letters and presses wait with macOS, `x` and `|`, while that is watched. How many
+// of them come in each fetch, one digit for each.
+uint32_t shrike_try_split(uint64_t host, uint32_t kind, const uint8_t *what, size_t len) {
+    @autoreleasepool {
+        try_watch(host, kind);
+        while (try_next()) {}
+        for (size_t i = 0; i < len; i++) {
+            NSEvent *e = what[i] == '|'
+                ? [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil eventNumber:0 clickCount:1 pressure:1]
+                : [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"x" charactersIgnoringModifiers:@"x" isARepeat:NO keyCode:7];
+            [NSApp postEvent:e atStart:NO];
+        }
+        uint32_t counts = 0;
+        size_t come = 0;
+        for (int i = 0; i < 9 && come < len; i++) {
+            shrike_watch_input(host, kind, true, true);
+            has_ended = false;
+            uint32_t n = 0;
+            while (try_next()) n++;
+            come += n;
+            counts = counts * 10 + n;
+        }
+        watched = 0;
+        buttons_down = 0;
+        shrike_take_lost();
+        return counts;
+    }
+}
+// For the tests: some text was lost, or not.
+void shrike_try_lose_text(bool is_lost) { texts = is_lost ? MOST_TEXTS + 1 : 0; }
+// For the tests: whether it was told that a field has the keyboard.
+bool shrike_try_in_field(void) { return has_field; }
+// For the tests: how much of what the user saw is kept.
+uint32_t shrike_try_seen(void) { return (uint32_t)seen_len; }
+
+// For the tests: whether the window takes only what it has room for now.
+bool shrike_try_watched(void) { return watched != 0; }
+
+// For the tests: that many keys wait with macOS, with `moves` of the pointer behind each, when
+// that begins to be watched. Each has other keys down than the one before when they are `mixed`.
+// Answers in how many fetches `ui` got all of them, 256 times the
+// most keys in one of these, and 65536 when one before the last said that it was all, or the
+// last one did not, or something was lost.
+uint32_t shrike_try_fetch(uint64_t host, uint32_t kind, uint32_t keys, uint32_t moves, bool mixed) {
+    @autoreleasepool {
+        try_watch(host, kind);
+        settling = SETTLING;
+        moved_with = 0;
+        for (uint32_t i = 0, n = 0; i < keys; i++) {
+            [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"x" charactersIgnoringModifiers:@"x" isARepeat:YES keyCode:7] atStart:NO];
+            for (uint32_t k = 0; k < moves; k++) [NSApp postEvent:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:NSMakePoint(i, k) modifierFlags:mixed && n++ % 2 == 0 ? NSEventModifierFlagShift : 0 timestamp:0 windowNumber:0 context:nil eventNumber:0 clickCount:0 pressure:0] atStart:NO];
+        }
+        uint32_t fetches = 0, most = 0, seen = 0;
+        bool is_wrong = false, is_all = false;
+        while (!is_all && fetches < 200) {
+            // As `shrike_watch_input` does each time.
+            taken = 0;
+            has_ended = false;
+            last_drained = DRAINED_IDS;
+            uint32_t now = 0;
+            NSEvent *e;
+            while ((e = try_next())) {
+                if (e.type != NSEventTypeKeyDown) continue;
+                now++;
+                blood_ui_post_event(host, TRY_KEY, TRY_REPEAT, NSRightArrowFunctionKey, 0);
+            }
+            uint64_t out[4 * 64];
+            blood_ui_poll(host, 0, out, 64);
+            fetches++;
+            seen += now;
+            if (now > most) most = now;
+            is_all = last_drained != DRAINED_IDS;
+            if (is_all != (seen == keys && fetches > SETTLING)) is_wrong = true;
+        }
+        watched = 0;
+        return fetches + most * 256 + (is_wrong || shrike_take_lost() ? 65536 : 0);
+    }
+}
+// None when that is past `DRAINED_IDS`: then something may still wait.
+uint32_t shrike_last_drained(void) { return last_drained; }
+bool shrike_take_lost(void) {
+    bool was = lost;
+    lost = false;
+    return was;
+}
+
+// There is no window in the tests, but they may press Escape.
+static bool has_escape;
+bool shrike_has_press(void) {
+    @autoreleasepool { return (app_window || has_escape) && waits(PRESSES); }
+}
+
+// For the tests: has Escape wait in the queue of macOS, or takes it from there.
+void shrike_try_escape(bool waits_there) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        has_escape = waits_there;
+        while ([NSApp nextEventMatchingMask:NSEventMaskKeyDown untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES]) {}
+        if (waits_there) [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"\x1b" charactersIgnoringModifiers:@"\x1b" isARepeat:NO keyCode:53] atStart:NO];
+    }
+}
+
+// For the tests: does that without a window while a key waits in the queue of macOS, and
+// hands on what is in there. Answers whether the mark had to wait for its turn.
+bool shrike_try_mark(uint64_t host, uint32_t kind, uint32_t mark) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        // The queue is there only after somebody asked for it.
+        (void)[NSApp nextEventMatchingMask:NSEventMaskAny untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:NO];
+        [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyUp location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"x" charactersIgnoringModifiers:@"x" isARepeat:NO keyCode:7] atStart:NO];
+        if (!waits(INPUT)) return false;
+        queue_mark(host, kind, mark);
+        bool had_key = false, waited = false;
+        NSEvent *e;
+        while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES])) {
+            if (e.type == NSEventTypeKeyUp) had_key = true;
+            else if (e.type == NSEventTypeSystemDefined && e.subtype == MARK) waited = had_key;
+            [NSApp sendEvent:e];
+        }
+        return waited;
+    }
+}
+
 // What there is to do once, as soon as there is a window.
 void shrike_setup_window(uint64_t window, const uint8_t *name, size_t len) {
     ui_window = window;
@@ -528,6 +1070,7 @@ void shrike_setup_window(uint64_t window, const uint8_t *name, size_t len) {
         drop.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [drop registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
         [win.contentView addSubview:drop];
+        listen_for_presses();
     }
 }
 

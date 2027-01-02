@@ -1,0 +1,66 @@
+/// Claude Code, asked once without a conversation.
+namespace shrike.ai
+
+/// No tools, no servers, none of the user's own instructions, hooks or commands, and
+/// nothing kept of the session. Never `--bare`: that does not use the subscription.
+priv fn claude_arguments(model: str) -> Vec<str> {
+    let out: Vec<str> = [
+        "-p", "--input-format", "text", "--output-format", "stream-json", "--verbose"
+        "--safe-mode", "--restricted", "--tools", "", "--strict-mcp-config", "--disable-slash-commands"
+        "--permission-mode", "dontAsk", "--permission-prompts", "none", "--no-session-persistence", "--no-chrome"
+        "--system-prompt", CONTRACT.clone()
+    ]
+    if model != "default" {
+        out.push("--model")
+        out.push(model.clone())
+    }
+    out
+}
+
+/// What the model said, from the events that the program wrote, one a line.
+priv fn read_claude(o: Output) -> str fails { Problem } {
+    let answer: Option<str> = .None
+    let began = false
+    for line in o.out.lines() {
+        if line.trim().is_empty() { continue }
+        let .Some(e) = parsed(line) else { fail Problem.Failed }
+        // The answer is the last there is.
+        if answer is .Some(_) { fail Problem.NoAnswer }
+        match text_at(e, "type") {
+            "system" => match text_at(e, "subtype") {
+                // It tells what it was started with, so that is not only hoped for.
+                "init" => {
+                    if began || !is_empty_list(e, "tools") || !is_empty_list(e, "mcp_servers") || text_at(e, "apiKeySource") != "none" { fail Problem.Unsafe }
+                    began = true
+                }
+                "api_retry" | "ui_invalidate" => ()
+                _ => fail Problem.Unsafe
+            }
+            "assistant" => if !is_only_text(e) { fail Problem.Unsafe }
+            "rate_limit_event" => ()
+            "result" => {
+                let said = text_at(e, "result")
+                if text_at(e, "subtype") != "success" || !is_false(e, "is_error") { fail problem_in(said) }
+                if !began || !is_empty_list(e, "permission_denials") { fail Problem.Unsafe }
+                // Cut off, or refused.
+                if text_at(e, "stop_reason") != "end_turn" { fail Problem.NoAnswer }
+                answer = .Some(said)
+            }
+            _ => fail Problem.Unsafe
+        }
+    }
+    let .Some(said) = answer else { fail Problem.Failed }
+    if o.code != 0 { fail Problem.Failed }
+    said
+}
+
+/// Whether the model wrote or thought in this message, and did not reach for a tool.
+priv fn is_only_text(e: std.json.Value) -> bool {
+    let .Some(message) = e.get_view("message") else { return false }
+    let .Some(parts) = message.get_view("content") else { return false }
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { return false }
+        if !(text_at(part, "type") is "text" | "thinking" | "redacted_thinking") { return false }
+    }
+    parts.is_array()
+}

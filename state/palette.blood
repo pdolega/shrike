@@ -108,6 +108,10 @@ pub fn App.name_of(app: App, what: Target) -> str {
 /// What a screen reader says about number `i` of the list.
 pub fn App.palette_spoken(app: App, p: List<Target>, i: u64) -> str {
     let more = match p.hits[i] {
+        .Run(.AiEdit) => {
+            let keys = app.config.keys_text(.AiEdit)
+            "${app.config.ai.provider.title()}${if keys.is_empty() { "" } else { ", ${keys}" }}"
+        }
         .Run(command) => app.config.keys_text(command)
         .File(id) => {
             let ix = app.find_file(id) ?? app.active

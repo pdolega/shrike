@@ -22,6 +22,7 @@ pub fn perform(mut app: shrike.state.App, job: shrike.state.Job) needs { std.sys
         (.Quit, _) => return leave(mut app, .None)
         (.SaveFirst, _) => return save_asked(mut app)
         (.DropText, _) => return drop_asked(mut app)
+        (.FindAi, _) => return if is_file_gone(app) { app.close_ai_edit(shrike.state.FILE_GONE) } else { app.found_ai(find_ai(app)) }
         // The file has been closed since.
         (_, .None) => return
         (.Save, .Some(ix)) => save(mut app, ix)
@@ -58,6 +59,8 @@ pub fn paste(mut app: shrike.state.App, file: u64, text: str) {
     app.files[ix].dragging = false
     app.files[ix].scroll.to_caret = true
     app.files[ix].scroll.wait_for_focus()
+    // The prompt may have been opened since, for what was selected before.
+    app.check_ai_edit()
 }
 
 /// Opens `paths` beside the files that are open already and shows the first of
@@ -186,13 +189,18 @@ fn reload_settings(mut app: shrike.state.App) needs { std.sys.Fs } {
         .Ok(.Some(c)) => {
             let wrong = c.problems.len()
             if lost { c.problems.insert(0, "Your last change was undone: the config file cannot be written") ?? () }
+            let was = app.config.ai.clone()
             app.configure(move c, path)
+            let closed = app.recheck_ai_edit(was)
+            // The text may be larger now, or wider.
+            app.files[app.active].scroll.to_prompt = if app.ai_edit is .Some(_) { .Some(0) } else { .None }
             app.status = match wrong {
                 0 => "Reloaded"
                 1 => "Reloaded, but 1 line is wrong"
                 n => "Reloaded, but ${n} lines are wrong"
             }
             app.check_font()
+            if !closed.is_empty() { app.say_ai(closed) }
         }
     }
 }

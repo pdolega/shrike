@@ -9,6 +9,8 @@ priv const TITLE_SIDE: f32 = 84.0
 /// Footer width taken by the room around what its controls say, by the keyboard at its
 /// end and by the gaps.
 priv const FOOTER_FIXED: f32 = 214.0
+/// The same without any of the controls.
+priv const FOOTER_BARE: f32 = 74.0
 /// A shortened text says nothing below this many characters.
 priv const MIN_CELLS: u64 = 6
 
@@ -57,22 +59,51 @@ priv fn draw_footer(app: shrike.state.App, mut v: ui.View<Msg>) {
             ("zoom", "${app.config.zoom}%", .ZoomReset, control)
             ("zoom_in", "+", .ZoomIn, sign)
         ]
+        let words = "${app.words()} words"
+        let message = if app.ai_edit is .Some(p) { p.discloses() } else if app.hover.is_empty() || app.has_ai_note() { app.status.clone() } else if app.is_reading() { app.hover.clone() } else { "Cmd+click: ${app.hover}" }
+        // Who gets the text, and what came of it, is not cut off: the count gives way to
+        // that, then the controls that change least.
+        let is_first = !message.is_empty() && (app.ai_edit is .Some(_) || app.has_ai_note())
+        let told = font
+        if is_first {
+            // In the narrowest window it is alone here, and smaller.
+            for pt in [STATUS_PT - 1.0, STATUS_PT - 2.0] { if v.measure_text(message, told) + 22.0 > v.vp().w - FOOTER_BARE { told = bar_font(app.look(), pt) } }
+        }
+        let wanted = if is_first { v.measure_text(message, told) + 22.0 } else { 0.0 }
+        let room = v.vp().w - FOOTER_FIXED - wanted
+        let all_labels = ""
+        for (_, label, _, _) in controls { all_labels.push(label) }
+        let has_words = !is_first || v.measure_text("${all_labels}${words}", font) + 14.0 <= room
+        let shown: Vec<bool> = [true for _ in controls]
+        // What the hidden ones leave of the room around them.
+        let spared: f32 = 0.0
+        if is_first {
+            // The two signs go together.
+            for (i, k, around) in [(2u64, 2u64, 16.0f32), (3, 3, 16.0), (0, 0, 16.0), (4, 4, 16.0), (5, 7, 44.0), (6, 6, 16.0), (1, 1, 16.0)] {
+                let left_labels = ""
+                for j in 0..controls.len() { if shown[j] { left_labels.push(controls[j].1) } }
+                if v.measure_text(left_labels, font) - spared <= room { break }
+                shown[i] = false
+                shown[k] = false
+                spared += around
+            }
+        }
         let labels = ""
-        for (key, label, command, style) in controls {
+        for j in 0..controls.len() {
+            if !shown[j] { continue }
+            let (key, label, command, style) = controls[j]
             button(key, label, Msg.Do(command), style, mut v)
             labels.push(label)
         }
         v.space()
-        let words = "${app.words()} words"
-        let message = if app.hover.is_empty() { app.status.clone() } else if app.is_reading() { app.hover.clone() } else { "Cmd+click: ${app.hover}" }
-        let meta = v.style(ui.Style { color: .Some(muted(light)), font, pad: ui.Insets.xy(10.0, 0.0) })
+        let meta = v.style(ui.Style { color: .Some(if is_first { hint(light) } else { muted(light) }), font: told, pad: ui.Insets.xy(10.0, 0.0) })
         // The message gets what the controls and the word count leave.
-        let free = v.vp().w - FOOTER_FIXED - v.measure_text(labels, font)
-        let cells = cells_in(free - 22.0, font, mut v)
-        let left = cells - std.num.min(cells, words.str_width())
+        let free = v.vp().w - FOOTER_FIXED + spared - v.measure_text(labels, font)
+        let cells = cells_in(free - 22.0, told, mut v)
+        let left = cells - if has_words { std.num.min(cells, words.str_width()) } else { 0 }
         if !message.is_empty() && left >= MIN_CELLS { v.text("status", ui.tokens.fit(message, left, .Middle), meta) }
         // Cut off it would say nothing, and there may still be room for the sign.
-        if v.measure_text(words, font) <= free {
+        if has_words && v.measure_text(words, font) <= free {
             v.text("words", words, v.style(ui.Style { color: .Some(muted(light)), font, pad: ui.Insets { left: 10.0, right: 4.0 } }))
         }
         // Lit while the page that it opens is there.
